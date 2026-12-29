@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>To record when you press Record. The sound stays on this Mac.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>To open your sounds and save projects and exports on the Desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>To open your sounds and save projects and exports in Documents.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>To open your sounds and save projects and exports in Downloads.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>To open your sounds and save projects and exports on this disk.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>To open your sounds and save projects and exports on this server.</string>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Novrin Audio project</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSTypeIsPackage</key>
+			<true/>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>org.novrin.audio.project</string>
+			</array>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Sound</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<!-- The wide kind, not the exact ones: so "Open With" offers this app, and the standard app stays what it was -->
+				<string>public.audio</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>org.novrin.audio.project</string>
+			<key>UTTypeDescription</key>
+			<string>Novrin Audio project</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>com.apple.package</string>
+				<string>public.composite-content</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>naudio</string>
+				</array>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

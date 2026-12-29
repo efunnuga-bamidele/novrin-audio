@@ -111,7 +111,7 @@ The meter shows the loudness of the last 3 seconds, of all since Play, and the h
 
 ## Playing
 
-A thread of its own works out sound ahead of time into a store of about 0.15 s, from which the sound system takes it. A change while playing makes a new, warmed-up copy of only what changed, on another thread, which takes over within 10 ms of crossfade. When a disk is too slow the sound stops for a moment and goes on where it was; nothing is skipped.
+A thread of its own works out sound ahead of time into a store of about 0.15 s, from which the sound system takes it. A change while playing makes a new, warmed-up copy of only what changed, on another thread, which takes over within 10 ms of crossfade. It begins when the store is full. When a disk is too slow the sound stops for a moment and goes on where it was; nothing is skipped.
 
 ## Recording
 
@@ -131,7 +131,7 @@ Works on the whole project, so that all tracks stay together. Quiet means: on ev
 
 WAV (16, 24, 32-bit float), AIFF (16, 24), M4A (AAC, 128 to 256 kbit/s), FLAC (16, 24). At 44,100, 48,000 or the project's rate. The whole, the selected time, or each track in a file of its own (each with its effects, volume and pan and through the master's volume, without its limiter, so that together they give the mix before the limiter). 16 bit gets triangular dither, always the same.
 
-Information (title, artist, album, year, comment) only when the switch for it is on; nothing about the user or the Mac.
+Information (title, artist, album, year, comment) only when the switch for it is on; nothing about the user or the Mac. WAV and AIFF carry it as an ID3 chunk, because their own old fields know no letters beyond ASCII; WAV has the old fields too.
 
 A new hidden file is written, sent to the disk, opened again and checked for its length, and then takes its name in one step. An existing file is replaced only after the user agreed. WAV over 4 GB becomes RF64. MP3 cannot be written by macOS; the app says so.
 
@@ -140,7 +140,7 @@ A new hidden file is written, sent to the disk, opened again and checked for its
 1. New projects live in the app's own folder until they are saved, so recording works at once.
 2. Two seconds after a change, at the latest five, the notes of the project go first into a copy in the app's own folder, then into the project. Two queues: a server that does not answer cannot hold up the copy.
 3. Saving writes a new file, sends it to the disk, reads it back, and swaps the two in one step. When something else changed the old one, nothing is saved over it until the user chooses.
-4. "Save As" copies the sounds beside the new place under a hidden name, checks them, and gives the project its name only when all is there. The old place is given up only then. A project that is replaced goes to the Trash.
+4. "Save As" copies the sounds beside the new place under a hidden name, checks them, and gives the project its name only when all is there. Recordings that are in the folder but not yet in the project go along. The old place is given up only then. A project that is replaced goes to the Trash.
 5. A project that is moved in the Finder while it is open is followed.
 6. Undo for every change, 200 steps. Sounds are not taken out by undo.
 7. Sounds that no clip uses stay until "Clean Up", which moves them to the Trash after asking.
