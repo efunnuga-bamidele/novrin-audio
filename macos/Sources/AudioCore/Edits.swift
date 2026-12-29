@@ -16,8 +16,15 @@ extension Track {
 
     /// Cuts every chosen clip that lies over this place in two. The new right halves get the numbers from `next` on.
     @discardableResult mutating func split(at t: Int, only: Set<Int>? = nil, next: inout Int) -> [Int] {
-        var new: [Clip] = []
-        for i in clips.indices where clips[i].start < t && t < clips[i].end && (only?.contains(clips[i].id) ?? true) {
+        var new: [Clip] = [], swapped: [Int] = []
+        let over = clips.indices.filter { !clips[$0].isOff && clips[$0].start < t && t < clips[$0].end }
+        var chosen = only
+        if over.count > 1, over.contains(where: { only?.contains(clips[$0].id) ?? true }) {
+            swapped = settle(over, t)
+            // All that is heard there, or the pieces would cross over with what lies beside them
+            chosen?.formUnion(over.map { clips[$0].id })
+        }
+        for i in clips.indices where clips[i].start < t && t < clips[i].end && (chosen?.contains(clips[i].id) ?? true) {
             let k = t - clips[i].start
             var right = clips[i]
             right.id = next
@@ -25,16 +32,37 @@ extension Track {
             right.start = t
             right.length -= k
             if right.loop > 0 { right.phase = (right.phase + k) % right.loop } else { right.offset += k }
-            right.fadeIn = 0
-            right.fadeOut = min(right.fadeOut, right.length)
+            // Each fade goes on over the cut, as if there were none
+            if right.fadeIn - right.fadeInDone > k { right.fadeInDone += k } else { right.fadeIn = 0; right.fadeInDone = 0 }
+            if clips[i].fadeOut - clips[i].fadeOutRest > right.length { clips[i].fadeOutRest += right.length } else { clips[i].fadeOut = 0; clips[i].fadeOutRest = 0 }
             clips[i].length = k
-            clips[i].fadeIn = min(clips[i].fadeIn, k)
-            clips[i].fadeOut = 0
             new.append(right)
         }
         clips += new
         sort()
-        return new.map(\.id)
+        return new.map(\.id) + swapped
+    }
+    /// Clips that cross over here get the fades that they have there from each other, because the pieces would not overlap in the same way any more.
+    private mutating func settle(_ over: [Int], _ t: Int) -> [Int] {
+        for i in over {
+            for j in over where clips[i].start < clips[j].start && clips[i].end < clips[j].end {
+                let a = clips[i], b = clips[j], n = a.end - b.start
+                guard n >= a.fadeOut, n >= b.fadeIn else {
+                    if n >= a.fadeOut { clips[i].fadeOut = n; clips[i].fadeOutRest = 0 }
+                    if n >= b.fadeIn { clips[j].fadeIn = n; clips[j].fadeInDone = 0 }
+                    continue
+                }
+                if over.count == 2, a.isSamePlace(b) {
+                    // Both play the same: one ends here, and the other one begins
+                    clips[i].length = t - a.start; clips[i].fadeOut = 0; clips[i].fadeOutRest = 0
+                    clips[j].offset += t - b.start; clips[j].length -= t - b.start; clips[j].start = t; clips[j].fadeIn = 0; clips[j].fadeInDone = 0
+                    return [b.id]
+                }
+                clips[i].fadeOut = n; clips[i].fadeOutRest = 0
+                clips[j].fadeIn = n; clips[j].fadeInDone = 0
+            }
+        }
+        return []
     }
     /// Takes the time from `a` to `b` out of the line; what is behind it moves up.
     mutating func closeLine(_ a: Int, _ b: Int) {
@@ -42,7 +70,8 @@ extension Track {
         let va = lineDB(at: a), vb = lineDB(at: b)
         var l = line.filter { $0.at < a }
         let after = line.filter { $0.at >= b }.map { Point($0.at - (b - a), $0.db) }
-        if va != vb || !l.isEmpty || !after.isEmpty {
+        // The last point must not vanish: without one the line is at 0
+        if va != vb || l.last?.db != va || (after.first?.db ?? va) != va {
             l.append(Point(a, va))
             if va != vb { l.append(Point(a + 1, vb)) }
         }
@@ -85,6 +114,22 @@ extension Project {
     }
     public mutating func delete(clips: Set<Int>) { for i in tracks.indices { tracks[i].clips.removeAll { clips.contains($0.id) } } }
 
+    /// Takes clips out and closes the time in which nothing else lies on their track.
+    public mutating func deleteClosing(_ ids: Set<Int>) {
+        for i in tracks.indices {
+            var gone: [(Int, Int)] = []
+            for c in tracks[i].clips where ids.contains(c.id) { if let l = gone.last, c.start <= l.1 { gone[gone.count - 1].1 = max(l.1, c.end) } else { gone.append((c.start, c.end)) } }
+            guard !gone.isEmpty else { continue }
+            tracks[i].clips.removeAll { ids.contains($0.id) }
+            var free: [(Int, Int)] = []
+            for (a, b) in gone {
+                var at = a
+                for c in tracks[i].clips where c.end > a && c.start < b { if c.start > at { free.append((at, c.start)) }; at = max(at, c.end) }
+                if at < b { free.append((at, b)) }
+            }
+            cut(free, tracks: [tracks[i].id], closes: true)
+        }
+    }
     /// Takes a stretch of time out of some tracks, or of all of them. With `closes`, what is behind it moves up.
     public mutating func cut(_ a: Int, _ b: Int, tracks which: Set<Int>? = nil, closes: Bool) { cut([(a, b)], tracks: which, closes: closes) }
     /// The stretches are in order and do not touch.
@@ -111,7 +156,14 @@ extension Project {
         split(at: t)
         for i in tracks.indices {
             for k in tracks[i].clips.indices where tracks[i].clips[k].start >= t { tracks[i].clips[k].start += n }
-            for k in tracks[i].line.indices where tracks[i].line[k].at >= t { tracks[i].line[k].at += n }
+            let line = tracks[i].line, v = tracks[i].lineDB(at: t)
+            for k in line.indices where line[k].at >= t { tracks[i].line[k].at += n }
+            // The slope stops for the silence, and goes on behind it from the same height
+            if let first = line.first, let last = line.last, first.at < t, last.at >= t, n > 0 {
+                tracks[i].line.append(Point(t, v))
+                if !line.contains(where: { $0.at == t }) { tracks[i].line.append(Point(t + n, v)) }
+                tracks[i].line.sort { $0.at < $1.at }
+            }
         }
         for k in markers.indices where markers[k].at >= t { markers[k].at += n }
     }
@@ -148,8 +200,7 @@ extension Project {
                 c.start = t
                 c.length -= k
             } else { c.length = t - c.start }
-            c.fadeIn = min(c.fadeIn, c.length)
-            c.fadeOut = min(c.fadeOut, c.length)
+            c.shortenFades()
         }
     }
     /// The clip repeats: twice at first, then as far as its end is pulled.
@@ -162,8 +213,7 @@ extension Project {
                 c.length = min(c.length, c.loop - c.phase)
                 c.loop = 0
                 c.phase = 0
-                c.fadeIn = min(c.fadeIn, c.length)
-                c.fadeOut = min(c.fadeOut, c.length)
+                c.shortenFades()
             }
         }
     }

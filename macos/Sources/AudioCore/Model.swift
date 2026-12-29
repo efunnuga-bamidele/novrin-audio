@@ -31,6 +31,8 @@ public struct Clip: Codable, Equatable, Sendable, Identifiable {
     /// In dB.
     public var gain = 0.0
     public var fadeIn = 0, fadeOut = 0
+    /// After a cut through a fade: how much of the fade-in lies before the clip, and how much of the fade-out behind it.
+    public var fadeInDone = 0, fadeOutRest = 0
     /// 0, or the length of the piece from `offset` on that repeats. `phase` is where in it the clip begins.
     public var loop = 0, phase = 0
     /// Kept and seen, not heard.
@@ -39,6 +41,11 @@ public struct Clip: Codable, Equatable, Sendable, Identifiable {
         self.id = id; self.sound = sound; self.name = name; self.start = start; self.offset = offset; self.length = length
     }
     public var end: Int { start + length }
+    /// How much of the fades lies in the clip. Setting them makes new, whole ones.
+    public var inLength: Int { get { min(max(0, fadeIn - fadeInDone), length) } set { fadeIn = min(max(0, newValue), length); fadeInDone = 0 } }
+    public var outLength: Int { get { min(max(0, fadeOut - fadeOutRest), length) } set { fadeOut = min(max(0, newValue), length); fadeOutRest = 0 } }
+    /// Fades that nothing cut are never longer than their clip.
+    mutating func shortenFades() { if fadeInDone == 0 { fadeIn = min(fadeIn, length) }; if fadeOutRest == 0 { fadeOut = min(fadeOut, length) } }
     /// The place in the sound for the i-th sample of the clip.
     public func source(_ i: Int) -> Int { loop > 0 ? offset + (phase + i) % loop : offset + i }
 }

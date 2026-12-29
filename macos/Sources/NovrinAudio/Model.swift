@@ -303,7 +303,7 @@ import Observation
         guard !ids.isEmpty else { return }
         attempt(ids.count == 1 ? "Delete Clip" : "Delete Clips") { p in
             guard closes else { p.delete(clips: ids); return }
-            for t in p.tracks { for c in t.clips.reversed() where ids.contains(c.id) { p.delete(clips: [c.id]); p.cut(c.start, c.end, tracks: [t.id], closes: true) } }
+            p.deleteClosing(ids)
         }
     }
     var canDelete: Bool { stretch != nil || !picked.isEmpty || point != nil }
@@ -345,7 +345,7 @@ import Observation
     func fade(start: Bool) {
         let t = now
         guard let c = one ?? track?.clips.first(where: { !$0.isOff && $0.start < t && t < $0.end }), c.start < t, t < c.end else { say("Put the play position inside a clip first."); return }
-        attempt(start ? "Fade In" : "Fade Out") { $0.change(clip: c.id) { if start { $0.fadeIn = t - c.start } else { $0.fadeOut = c.end - t } } }
+        attempt(start ? "Fade In" : "Fade Out") { $0.change(clip: c.id) { if start { $0.inLength = t - c.start } else { $0.outLength = c.end - t } } }
     }
     @discardableResult func change(_ id: Int, _ title: String, typed: Bool = true, _ f: @escaping (inout Clip) -> Void) -> String? { attempt(title, key: "\(title) \(id)", typed: typed) { $0.change(clip: id, f) } }
     @discardableResult func change(track id: Int, _ title: String, _ f: (inout Track) -> Void) -> String? { attempt(title, key: "\(title) \(id)", typed: true) { p in if let i = p.trackIndex(id) { f(&p.tracks[i]) } } }
@@ -387,8 +387,11 @@ import Observation
         p.end = end
         if repeats, end - first >= rate / 10 { p.loops = first..<end }
         p.isBefore = isBefore
+        p.sounds = soundChanges
         return p
     }
+    /// Counts the times when sounds could be read that could not be read before.
+    @ObservationIgnored private var soundChanges = 0
     private func start(from t: Int, stretch s: Stretch?) {
         let end = s?.to ?? project.heardLength
         guard end > 0 else { live.isPlaying = false; say("There is nothing to hear yet. Record something, or bring in a sound file."); return }
@@ -478,6 +481,7 @@ import Observation
     private(set) var isTaking = false
     func stopRecording(_ why: Recorder.End = .user) { recorder.stop(why) }
     private func recorded(_ take: Recorder.Take?) {
+        let stood = live.isPlaying && transport.heard().gaps > 0 ? " The other tracks stood still for a moment meanwhile. Listen whether the recording is in time with them." : ""
         transport.stop()
         quietMeters()
         live.time = cursor
@@ -519,7 +523,7 @@ import Observation
                 id = c.id
             }
             onRecorded()
-            if let why { say("The recording could not be put on its track: \(why) It is kept in the project’s folder."); found.append(.init(file: sound.file, length: sound.length, channels: sound.channels, place: Place(start: take.start, from: take.from, track: take.sound.name))) } else if let id { pick([id]); cursor = a; live.time = a; onTick(); say(words ?? "Recorded \(TimeText.spoken(n, rate)).") } else { say(words ?? "Stopped before the count-in was over. What was heard until then is in the list of sounds.") }
+            if let why { say("The recording could not be put on its track: \(why) It is kept in the project’s folder."); found.append(.init(file: sound.file, length: sound.length, channels: sound.channels, place: Place(start: take.start, from: take.from, track: take.sound.name))) } else if let id { pick([id]); cursor = a; live.time = a; onTick(); say((words ?? "Recorded \(TimeText.spoken(n, rate)).") + stood) } else { say(words ?? "Stopped before the count-in was over. What was heard until then is in the list of sounds.") }
         }
     }
 
@@ -586,6 +590,7 @@ import Observation
             }
             guard box === self.box else { return }
             missing = gone
+            soundChanges += 1
             if !gone.isEmpty { tab = .project; say(gone.count == 1 ? "One sound is missing. Its clips are marked and silent; nothing else is lost." : "\(gone.count) sounds are missing. Their clips are marked and silent; nothing else is lost.") }
             follow()
             for s in p.sounds where gone[s.id] == nil && peaks[s.id] == nil {
@@ -613,6 +618,7 @@ import Observation
             missing[id] = await Recorder.apart { box.open(sound, in: project, rate: rate) }
             peaks[id] = x.peaks
             pictures += 1
+            soundChanges += 1
             // An older step would look for the old file
             undos = []; redos = []
             follow()

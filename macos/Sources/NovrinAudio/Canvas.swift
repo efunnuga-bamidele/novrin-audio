@@ -220,8 +220,9 @@ final class TrackCanvas: NSView, NSMenuItemValidation {
     }
     private func fade(_ c: Clip, _ i: Int) -> CGFloat {
         var g = 1.0
-        if c.fadeIn > 0, i < c.fadeIn { g *= sin(Double(max(0, i)) / Double(c.fadeIn) * .pi / 2) }
-        if c.fadeOut > 0, i > c.length - c.fadeOut { g *= sin(Double(max(0, c.length - i)) / Double(c.fadeOut) * .pi / 2) }
+        let a = c.fadeInDone + max(0, i), b = c.fadeOutRest + max(0, c.length - i)
+        if a < c.fadeIn { g *= sin(Double(a) / Double(c.fadeIn) * .pi / 2) }
+        if b < c.fadeOut { g *= sin(Double(b) / Double(c.fadeOut) * .pi / 2) }
         return g
     }
 
@@ -329,10 +330,10 @@ final class TrackCanvas: NSView, NSMenuItemValidation {
         if !c.isOff {
             ink.withAlphaComponent(0.75).setStroke()
             for start in [true, false] {
-                let n = start ? c.fadeIn : c.fadeOut
-                guard n > 0 else { continue }
+                let n = start ? c.fadeIn : c.fadeOut, past = Double(start ? c.fadeInDone : c.fadeOutRest) / Double(max(1, n))
+                guard n > 0, past < 1 else { continue }
                 let path = NSBezierPath(), width = Double(n) / scale
-                for k in 0...16 { let q = Double(k) / 16, px = start ? w.minX + width * q : w.maxX - width * q; let pt = CGPoint(x: px, y: w.maxY - w.height * sin(q * .pi / 2)); k == 0 ? path.move(to: pt) : path.line(to: pt) }
+                for k in 0...16 { let q = past + (1 - past) * Double(k) / 16, px = start ? w.minX + width * (q - past) : w.maxX - width * (q - past); let pt = CGPoint(x: px, y: w.maxY - w.height * sin(q * .pi / 2)); k == 0 ? path.move(to: pt) : path.line(to: pt) }
                 path.lineWidth = 1.2; path.stroke()
             }
             if c.loop > 0 {
@@ -356,7 +357,7 @@ final class TrackCanvas: NSView, NSMenuItemValidation {
         }
     }
     private func handle(_ c: Clip, _ r: CGRect, start: Bool) -> CGRect {
-        let px = start ? r.minX + Double(c.fadeIn) / scale : r.maxX - Double(c.fadeOut) / scale
+        let px = start ? r.minX + Double(c.inLength) / scale : r.maxX - Double(c.outLength) / scale
         return CGRect(x: min(max(px, r.minX + 6), r.maxX - 6) - 6, y: r.minY + Self.bar - 1, width: 12, height: 12)
     }
     private func drawRecording(_ i: Int, _ light: Bool, _ g: CGContext) {
@@ -517,7 +518,7 @@ final class TrackCanvas: NSView, NSMenuItemValidation {
         case .fade(let id, let start):
             guard let c = model.project.clip(id) else { return }
             let x = at(t, except: [id])
-            model.preview { $0.change(clip: id) { if start { $0.fadeIn = min(max(0, x - c.start), c.length) } else { $0.fadeOut = min(max(0, c.end - x), c.length) } } }
+            model.preview { $0.change(clip: id) { if start { $0.inLength = x - c.start } else { $0.outLength = c.end - x } } }
         case .wave(_, let track), .lane(let track): model.select(d.at == model.stretch?.from || hasSelected ? anchor(d.at) : caught(d.at), at(t), track: track); hasSelected = true
         case .ruler: model.select(hasSelected ? anchor(d.at) : caught(d.at), at(t), track: nil); hasSelected = true
         case .point(let track, let old):

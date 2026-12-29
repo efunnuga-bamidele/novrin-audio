@@ -62,6 +62,26 @@ import Testing
         #expect(!ClockRepair.isNeeded(take, rate: 48_000))
         tr.stop()
     }
+    /// The other tracks need seconds until they are heard: the recording is put right with their first sound.
+    @Test func inTimeWhenPlayingStartsLate() async throws {
+        final class Slow: SampleSource { let length: Int, s: any SampleSource, until: Double; init(_ s: any SampleSource, _ u: Double) { self.s = s; length = s.length; until = u }; func read(_ at: Int, _ n: Int, _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>) -> Bool { while Transport.clock < until { Thread.sleep(forTimeInterval: 0.01) }; return s.read(at, n, l, r) } }
+        var s = Studio([Made.noise(-30, 480_000)])
+        s.p.place(s.p.sounds[0], on: s.p.tracks[0].id, at: 0)
+        let ear = Ear(live: true), tr = Transport(ear), r = recorder(), slow = Slow(s.sources(s.p.sounds[0].id)!, Transport.clock + 2.8)
+        begin(r, tr, from: 240_000) { try tr.play(.init(project: s.p, sources: { _ in slow }, from: 240_000)) }
+        await until("open") { r.phase == .on }
+        var c = Transport.clock
+        let first = c
+        mouth.piece!(Piece(samples: Made.silence(4800), channels: 1, rate: 48_000, clock: c))
+        for _ in 0..<34 { c += 0.1; while Transport.clock < c { try await Task.sleep(for: .milliseconds(2)) }; mouth.piece!(Piece(samples: Made.silence(4800), channels: 1, rate: 48_000, clock: c)) }
+        let time = try #require(tr.time(atClock: first))
+        // Already while it runs: after a crash only this place is known
+        #expect(r.start.map { abs(Double($0) - time) < 3 } == true, "\(String(describing: r.start)) \(time)")
+        r.stop()
+        let take = try #require(await r.settled())
+        #expect(abs(Double(take.start) - time) < 3 && take.start < 160_000, "\(take.start) \(time)")
+        tr.stop()
+    }
     @Test func twoClocksAreBroughtTogether() throws {
         let u = t.url.appendingPathComponent(Project.newSoundName(isRecording: true)), w = try SoundWriter(u, rate: 48_000, channels: 1), x = Made.sine(440, -10, 4)
         try w.append(x, frames: x.count); w.finish()

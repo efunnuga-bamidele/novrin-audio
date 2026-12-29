@@ -43,7 +43,7 @@ Sounds are CAF: 32-bit float, one or two channels, always with the same 68-byte 
 - `format` "novrin-audio", `version` 1, `rate`.
 - `sounds`: `id`, `file` (name in `Sounds`), `name`, `channels`, `length`, `isRecording`.
 - `tracks`: `id`, `name`, `colour`, `volume` (dB), `pan` (−1 to 1), `isMuted`, `isSolo`, `line` (points `at`, `db`), `effects`, `clips`.
-- `clips`: `id`, `sound`, `name`, `start` (in the project), `offset` (in the sound), `length`, `gain` (dB), `fadeIn`, `fadeOut`, `loop` (0, or the length of the piece that repeats), `phase` (where in that piece it begins), `isOff`.
+- `clips`: `id`, `sound`, `name`, `start` (in the project), `offset` (in the sound), `length`, `gain` (dB), `fadeIn`, `fadeOut`, `fadeInDone` and `fadeOutRest` (how much of a fade lies outside of the clip, after a cut through it), `loop` (0, or the length of the piece that repeats), `phase` (where in that piece it begins), `isOff`.
 - `markers`: `id`, `at`, `name`. `master`: `volume`, `limits`, `ceiling`. `beat`: `tempo`, `beats`. `info`: `title`, `artist`, `album`, `year`, `comment`.
 
 **Reading is strict**: a higher version, an unknown key, a missing key, a wrong number, a reference to nothing, a file name that is not of the form above: refused, with the reason.
@@ -81,9 +81,12 @@ A track with nothing switched on is passed on **bit for bit**: every factor that
 ### Clips, cuts, fades
 
 - Fades follow a quarter of a sine. Two clips that overlap in part cross over by themselves for as long as they overlap: equal power, or, when both play the same place of the same sound, in a straight line, so that nothing gets louder.
-- **No clicks.** An edge in the middle of a sound gets a fade of 2 ms, also when the user has set none. Not when the next clip goes on with exactly the next sample: a split alone changes nothing. Not at the true start or end of a sound: that is as its maker wanted it.
+- **No clicks.** An edge in the middle of a sound gets a fade of 2 ms, also when the user has set none. Not when the next clip goes on with exactly the next sample: a split alone changes nothing, also in the middle of a fade or where clips cross over: each piece keeps its part of the fade. Where clips cross over, all of them are split. Not at the true start or end of a sound: that is as its maker wanted it.
 - Repeats: over the last 2 ms of each round the sound changes over to what comes before the start of the piece, so the seam is smooth.
 - `isOff` is for takes: such a clip is kept and seen, not heard.
+
+- Deleting clips and closing the gap takes out only time in which nothing else lies on that track; other clips and takes stay whole.
+- Cutting time out never empties a volume line, and silence that is put in holds the volume of its place.
 
 ### Volume
 
@@ -111,13 +114,13 @@ The meter shows the loudness of the last 3 seconds, of all since Play, and the h
 
 ## Playing
 
-A thread of its own works out sound ahead of time into a store of about 0.15 s, from which the sound system takes it. A change while playing makes a new, warmed-up copy of only what changed, on another thread, which takes over within 10 ms of crossfade. It begins when the store is full. When a disk is too slow the sound stops for a moment and goes on where it was; nothing is skipped.
+A thread of its own works out sound ahead of time into a store of about 0.15 s, from which the sound system takes it. A change while playing makes a new, warmed-up copy of only what changed, on another thread, which takes over within 10 ms of crossfade. Volume, pan, mute and solo go at once, also to a copy that is still waiting. It begins when the store is full. Stop never waits for a disk: each Play has its own store and thread, and an old one ends by itself. When a disk is too slow the sound stops for a moment and goes on where it was; nothing is skipped.
 
 ## Recording
 
 - **Where**: from the play position on the chosen track. What is heard on that track there is split and switched off (`isOff`), so the new take is heard and the old one is kept. "Use This Take" swaps them, also for a piece after a split.
 - **Meanwhile** the other tracks play. A count-in of one or two bars comes first when chosen. The own voice is not played back, because that would howl or lag.
-- **In time**: the first sample from the microphone and the sound from the speakers both carry the clock time of the Mac; both, and the delays macOS reports, give the place of the recording. A setting shifts it by hand. Two devices never run equally fast. When the clocks show more than 5 ms of difference at the end while other tracks played, the recording is brought to length in a second copy; the first stays in the project.
+- **In time**: the first sample from the microphone and the sound from the speakers both carry the clock time of the Mac; both, and the delays macOS reports, give the place of the recording. Until the other tracks are heard the place is a guess, which their first sound puts right. If they stood still for a moment meanwhile, the app says so. A setting shifts it by hand. Two devices never run equally fast. When the clocks show more than 5 ms of difference at the end while other tracks played, the recording is brought to length in a second copy; the first stays in the project.
 - **On the disk**: written with every piece that comes (about a tenth of a second) and sent to the disk each second.
 - **A disk that does not answer** for 10 seconds ends the recording. What had not surely reached it is put into a project of its own in the app's own folder; the rest is offered when the disk answers.
 - **It ends** with Stop, Space, 12 hours, less than 1 GB of free disk, a disk error, a disk that does not answer, a microphone that is gone or silent for 5 seconds, sleep, a locked screen, or another user. What was recorded is kept every time, and the app says why.

@@ -11,6 +11,9 @@ final class Hush: SoundOutput, @unchecked Sendable {
     /// The loudest sample so far, so that tests know that something was played.
     private var top: Float = 0
     var loudest: Float { lock.withLock { top } }
+    private var held = 0.0
+    /// As if the device had stood still for so many seconds.
+    func stumble(_ s: Double) { lock.withLock { held += s } }
     func start(rate: Int, pull: @escaping @Sendable (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>, Int, Double) -> Void) throws {
         let mine = lock.withLock { number += 1; return number }
         let t = Thread { [self] in
@@ -19,7 +22,7 @@ final class Hush: SoundOutput, @unchecked Sendable {
             while lock.withLock({ number == mine }) {
                 let due = began + Double(taken) / Double(rate)
                 if Transport.clock < due { Thread.sleep(forTimeInterval: 0.002); continue }
-                pull(&l, &r, 480, due + 0.01)
+                pull(&l, &r, 480, due + 0.01 + lock.withLock { held })
                 taken += 480
                 let m = l.reduce(Float(0)) { max($0, abs($1)) }
                 lock.withLock { top = max(top, m) }

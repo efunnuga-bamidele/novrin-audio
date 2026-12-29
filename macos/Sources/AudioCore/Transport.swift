@@ -31,6 +31,8 @@ public final class Transport: @unchecked Sendable {
         public var clicksUntil: Int?
         /// This track is silent, because it is being recorded.
         public var silent: Int?
+        /// Goes up when a sound can be read that could not be read before, or is another one.
+        public var sounds = 0
         public init(project: Project, sources: @escaping Sources, from: Int) { self.project = project; self.sources = sources; self.from = from }
         var heardProject: Project {
             guard let silent, let i = project.trackIndex(silent) else { return project }
@@ -53,50 +55,69 @@ public final class Transport: @unchecked Sendable {
         var plan: Plan?, number = 0
         var error: String?
     }
-    private let state = OSAllocatedUnfairLock(uncheckedState: State())
-    private let size: Int, ahead: Int
+    private let output: any SoundOutput, ahead: Int
+    private let lock = NSLock()
+    private var current: Run?
+    private var run: Run? { lock.withLock { current } }
+
+    public init(_ output: any SoundOutput, ahead: Int = 7200) { self.output = output; self.ahead = ahead }
+
+    public func play(_ plan: Plan) throws {
+        stop()
+        let r = Run(plan, ahead)
+        lock.withLock { current = r }
+        r.start()
+        do { try output.start(rate: plan.project.rate, pull: { r.pull($0, $1, $2, $3) }) } catch { stop(); throw error }
+    }
+    /// Silent when this returns. It waits for no disk: the thread that works out the sound ends by itself.
+    public func stop() {
+        output.stop()
+        run?.end()
+    }
+    /// The project has changed while playing. Volume, pan, mute and solo follow at once, the rest in about half a second.
+    public func change(_ plan: Plan) { run?.change(plan) }
+    /// For tests: how much is ready, and whether that is the end.
+    var ready: (count: Int, isDone: Bool, isBegun: Bool) { run?.ready ?? (0, false, false) }
+    public func heard() -> Heard { run?.heard() ?? Heard() }
+    /// The project time that is heard at a time of the clock. Nil before the first sound.
+    public func time(atClock c: Double) -> Double? { run?.time(atClock: c) }
+
+    /// The clock used everywhere here, in seconds.
+    public static var clock: Double { Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9 }
+
+/// From one Play to its Stop, with a store of its own: an old one that still waits for a disk disturbs nobody.
+private final class Run: @unchecked Sendable {
+    private let state: OSAllocatedUnfairLock<State>
+    private let size = 1 << 16, ahead: Int, first: Plan
     private let store: UnsafeMutablePointer<Float>
-    private let output: any SoundOutput
-    private var run = 0
     /// Prepares what takes long, beside the thread that plays.
     private let desk = DispatchQueue(label: "org.novrin.audio.prepare", qos: .userInitiated)
-    private let done = NSCondition()
-    private var isOver = true
 
-    public init(_ output: any SoundOutput, ahead: Int = 7200) {
-        self.output = output
+    init(_ plan: Plan, _ ahead: Int) {
         self.ahead = ahead
-        size = 1 << 16
+        first = plan
+        var s = State()
+        s.isRunning = true; s.plan = plan
+        s.marks = [Mark(index: 0, time: plan.from)]
+        state = OSAllocatedUnfairLock(uncheckedState: s)
         store = .allocate(capacity: 2 << 16)
         store.update(repeating: 0, count: 2 << 16)
     }
     deinit { store.deallocate() }
-
-    public func play(_ plan: Plan) throws {
-        stop()
-        state.withLockUnchecked { $0 = State(); $0.isRunning = true; $0.plan = plan }
-        isOver = false
-        let t = Thread { [self] in work(plan); done.lock(); isOver = true; done.broadcast(); done.unlock() }
+    func start() {
+        let t = Thread { [self] in work(first) }
         t.qualityOfService = .userInteractive
         t.stackSize = 4 << 20
         t.name = "Novrin Audio: playing"
         t.start()
-        do { try output.start(rate: plan.project.rate, pull: { [self] in pull($0, $1, $2, $3) }) } catch { stop(); throw error }
     }
-    /// Silent when this returns.
-    public func stop() {
-        output.stop()
-        state.withLockUnchecked { $0.isRunning = false }
-        done.lock()
-        while !isOver { done.wait() }
-        done.unlock()
-    }
-    /// The project has changed while playing. Volume, pan, mute and solo follow at once, the rest in about half a second.
-    public func change(_ plan: Plan) { state.withLockUnchecked { if $0.isRunning { $0.plan = plan; $0.number += 1 } } }
+    func end() { state.withLockUnchecked { $0.isRunning = false } }
+    private var goesOn: Bool { state.withLockUnchecked { $0.isRunning } }
+    func change(_ plan: Plan) { state.withLockUnchecked { if $0.isRunning { $0.plan = plan; $0.number += 1 } } }
 
     // MARK: The sound system's thread
 
-    private func pull(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, _ clock: Double) {
+    func pull(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, _ n: Int, _ clock: Double) {
         // It begins only with a full store, so that it does not stumble over its first steps
         let (from, there) = state.withLockUnchecked { ($0.read, $0.isRunning && ($0.read > 0 || $0.isDone || $0.written > ahead) ? min(n, $0.written - $0.read) : 0) }
         let mask = size - 1
@@ -119,24 +140,22 @@ public final class Transport: @unchecked Sendable {
     private func work(_ first: Plan) {
         var plan = first, number = 0
         let rate = plan.project.rate
-        @Sendable func make(_ p: Plan, _ at: Int) -> Mixer { Mixer(p.heardProject, p.sources, at: at, isBefore: p.isBefore, all: true) }
+        @Sendable func make(_ p: Plan, _ at: Int) -> Mixer { Mixer(p.heardProject, p.sources, at: at, isBefore: p.isBefore, all: true, goesOn: { [weak self] in self?.goesOn ?? false }) }
         var mixer = make(plan, plan.from), applied = plan
+        guard goesOn else { return }
         var meter = LoudnessMeter(rate), click = 0.0
         /// What the desk has ready.
         final class Box: @unchecked Sendable { let lock = NSLock(); var tracks: (at: Int, all: [TrackRenderer], plan: Plan)?; var lap: (number: Int, mixer: Mixer)?; var isBusy = false; var isLapBusy = false }
         let box = Box()
         let n = 512
         var l = [Float](repeating: 0, count: n), r = l
-        state.withLockUnchecked { $0.marks = [Mark(index: 0, time: plan.from)] }
         while true {
             let (isRunning, written, read, newPlan, newNumber) = state.withLockUnchecked { ($0.isRunning, $0.written, $0.read, $0.plan!, $0.number) }
             guard isRunning else { return }
             if newNumber != number {
                 number = newNumber
                 plan = newPlan
-                let q = plan.heardProject
-                for t in mixer.tracks { if let x = q.track(t.id) { t.set(Fader(x, isHeard: q.isHeard(x))) } }
-                mixer.master.set(volume: q.master.volume)
+                mixer.setFaders(plan.heardProject)
                 box.lock.withLock { box.lap = nil }
             }
             // Tracks that have to be made anew
@@ -153,14 +172,15 @@ public final class Transport: @unchecked Sendable {
                         let q = want.heardProject, p = was.heardProject
                         let all = q.tracks.map { t -> TrackRenderer in
                             if let o = p.track(t.id), let k = old.first(where: { $0.id == t.id }), !Self.differs(o, t, was, want) { return k }
-                            return TrackRenderer(t, rate, want.sources, isHeard: q.isHeard(t), isBefore: want.isBefore, at: at)
+                            return TrackRenderer(t, rate, want.sources, isHeard: q.isHeard(t), isBefore: want.isBefore, at: at, goesOn: { [weak self] in self?.goesOn ?? false })
                         }
                         box.lock.withLock { box.tracks = (at, all, want); box.isBusy = false }
                     }
                 }
             }
             // The next round of a repeat
-            if let loop = plan.loops, mixer.time < loop.upperBound, !box.lock.withLock({ box.isLapBusy || box.lap != nil }) {
+            // One that was begun before the last change is of no use
+            if let loop = plan.loops, mixer.time <= loop.upperBound, !box.lock.withLock({ if box.lap?.number != number { box.lap = nil }; return box.isLapBusy || box.lap != nil }) {
                 box.lock.withLock { box.isLapBusy = true }
                 let want = plan, k = number
                 desk.async { let m = make(want, loop.lowerBound); box.lock.withLock { box.lap = (k, m); box.isLapBusy = false } }
@@ -222,19 +242,15 @@ public final class Transport: @unchecked Sendable {
         return zip(p.tracks, q.tracks).contains { $0.id != $1.id || differs($0, $1, a, b) }
     }
     private static func differs(_ x: Track, _ y: Track, _ a: Plan, _ b: Plan) -> Bool {
-        x.clips != y.clips || x.effects != y.effects || (a.isBefore != b.isBefore && x.effects.isAnyOn)
+        a.sounds != b.sounds || x.clips != y.clips || x.effects != y.effects || (a.isBefore != b.isBefore && x.effects.isAnyOn)
     }
 
-    /// For tests: how much is ready, and whether that is the end.
     var ready: (count: Int, isDone: Bool, isBegun: Bool) { state.withLockUnchecked { ($0.written - $0.read, $0.isDone, $0.read > 0) } }
 
     // MARK: What is heard now
 
-    /// The clock used everywhere here, in seconds.
-    public static var clock: Double { Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1e9 }
-
-    public func heard() -> Heard {
-        let now = Self.clock
+    func heard() -> Heard {
+        let now = Transport.clock
         return state.withLockUnchecked { s in
             var h = Heard()
             h.gaps = s.gaps
@@ -248,12 +264,12 @@ public final class Transport: @unchecked Sendable {
             return h
         }
     }
-    /// The project time that is heard at a time of the clock. Nil before the first sound.
-    public func time(atClock c: Double) -> Double? {
+    func time(atClock c: Double) -> Double? {
         state.withLockUnchecked { s in
             guard let last = s.last, let rate = s.plan?.project.rate else { return nil }
             return Double(Self.time(s.marks, last.index)) + (c - last.clock) * Double(rate)
         }
     }
     private static func time(_ marks: [Mark], _ i: Int) -> Int { (marks.last { $0.index <= i } ?? marks.first).map { $0.time + max(0, i - $0.index) } ?? 0 }
+}
 }

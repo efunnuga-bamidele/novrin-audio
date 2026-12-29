@@ -47,6 +47,7 @@ import Testing
     @Test func changesWhilePlaying() throws {
         var s = MixTests.full(9); let old = s.p
         let ear = Ear(), t = Transport(ear)
+        ear.isEven = true
         try t.play(.init(project: s.p, sources: s.sources, from: 0))
         let a = ear.take(48_000, t).l
         // Another volume, an effect less, a clip moved
@@ -65,6 +66,70 @@ import Testing
         func step(_ x: ArraySlice<Float>) -> Float { zip(x, x.dropFirst()).map { abs($0 - $1) }.max()! }
         #expect(step(all[40_000..<200_000]) < 1.5 * max(step(was[...]), step(now[...])))
         #expect(t.heard().gaps == 0)
+    }
+    /// A disk that hangs: Stop does not wait for it, and the next Play is not disturbed.
+    @Test func stopWaitsForNoDisk() throws {
+        final class Stuck: SampleSource { let length = 480_000, gate: DispatchSemaphore; init(_ g: DispatchSemaphore) { gate = g }; func read(_ at: Int, _ n: Int, _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>) -> Bool { gate.wait(); gate.signal(); return true } }
+        let x = Made.noise(-20, 48_000), gate = DispatchSemaphore(value: 0); var s = Studio([x])
+        s.p.place(s.p.sounds[0], on: s.p.tracks[0].id, at: 0)
+        let ear = Ear(), t = Transport(ear), stuck = Stuck(gate), began = Transport.clock
+        try t.play(.init(project: s.p, sources: { _ in stuck }, from: 0))
+        Thread.sleep(forTimeInterval: 0.05)
+        t.stop()
+        #expect(Transport.clock - began < 1 && !t.heard().isPlaying)
+        try t.play(.init(project: s.p, sources: s.sources, from: 0))
+        let a = ear.take(10_000, t).l
+        gate.signal()
+        Thread.sleep(forTimeInterval: 0.05)
+        #expect(a + ear.take(10_000, t).l == Array(x[..<20_000]))
+        t.stop()
+    }
+    /// Mute, while something else is still being made anew.
+    @Test func muteRightAfterAnotherChange() throws {
+        let x = Made.noise(-20, 480_000); var s = Studio([x])
+        s.p.place(s.p.sounds[0], on: s.p.tracks[0].id, at: 0)
+        let ear = Ear(), t = Transport(ear)
+        try t.play(.init(project: s.p, sources: s.sources, from: 0))
+        _ = ear.take(4800, t)
+        s.p.tracks[0].effects.lowCut.isOn = true
+        t.change(.init(project: s.p, sources: s.sources, from: 0))
+        // Made anew, but not yet taking over
+        for _ in 0..<4 { Thread.sleep(forTimeInterval: 0.02); _ = ear.take(960, t) }
+        s.p.tracks[0].isMuted = true
+        t.change(.init(project: s.p, sources: s.sources, from: 0))
+        for _ in 0..<20 { Thread.sleep(forTimeInterval: 0.01); _ = ear.take(2400, t) }
+        #expect(ear.take(4800, t).l.allSatisfy { $0 == 0 })
+        t.stop()
+    }
+    /// A round that was prepared before a change is not played after it.
+    @Test func roundsFollowChanges() throws {
+        final class Slow: SampleSource { let length: Int, s: any SampleSource, wait: Lock<Bool>; init(_ s: any SampleSource, _ w: Lock<Bool>) { self.s = s; length = s.length; wait = w }; func read(_ at: Int, _ n: Int, _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>) -> Bool { s.read(at, n, l, r) } }
+        let x = Made.noise(-20, 48_000), wait = Lock(false); var s = Studio([x])
+        s.p.place(s.p.sounds[0], on: s.p.tracks[0].id, at: 0)
+        let inner = s.sources(s.p.sounds[0].id)!, slow = Slow(inner, wait), ear = Ear(), t = Transport(ear), asked = Lock(0)
+        // Making a mixer asks for the source; the second time (the round ahead) it takes a while
+        let sources: Sources = { _ in let n = asked.get() + 1; asked.set(n); if n == 2 { Thread.sleep(forTimeInterval: 0.3) }; return slow }
+        func plan() -> Transport.Plan { var p = Transport.Plan(project: s.p, sources: sources, from: 0); p.loops = 0..<48_000; return p }
+        try t.play(plan())
+        _ = ear.take(4800, t)
+        s.p.tracks[0].isMuted = true
+        t.change(plan())
+        Thread.sleep(forTimeInterval: 0.35)
+        _ = ear.take(43_200, t)
+        #expect(ear.take(144_000, t).l.allSatisfy { $0 == 0 })
+        t.stop()
+    }
+    @Test func soundsThatComeLater() throws {
+        let x = Made.noise(-20, 480_000); var s = Studio([x])
+        s.p.place(s.p.sounds[0], on: s.p.tracks[0].id, at: 0)
+        let ear = Ear(), t = Transport(ear)
+        try t.play(.init(project: s.p, sources: { _ in nil }, from: 0))
+        #expect(ear.take(4800, t).l.allSatisfy { $0 == 0 })
+        var p = Transport.Plan(project: s.p, sources: s.sources, from: 0); p.sounds = 1
+        t.change(p)
+        for _ in 0..<20 { Thread.sleep(forTimeInterval: 0.01); _ = ear.take(2400, t) }
+        #expect(ear.take(4800, t).l == Array(x[52_800..<57_600]))
+        t.stop()
     }
     @Test func countInAndSilentTrack() throws {
         let x = Made.noise(-20, 96_000); var s = Studio([x, x], tracks: 2)

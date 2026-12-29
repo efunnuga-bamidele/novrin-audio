@@ -79,7 +79,7 @@ extension Project {
                 guard c.start >= before else { return "clips are not in order." }
                 before = c.start
                 guard c.length > 0, c.length <= longest, c.start <= longest, c.end <= longest, c.offset >= 0, c.offset <= size, num(c.gain, Limits.gain) else { return "a clip lies outside of the project or its sound." }
-                guard (0...c.length).contains(c.fadeIn), (0...c.length).contains(c.fadeOut) else { return "a fade is longer than its clip." }
+                guard (0...longest).contains(c.fadeIn), (0...longest).contains(c.fadeOut), (0...c.fadeIn).contains(c.fadeInDone), (0...c.fadeOut).contains(c.fadeOutRest) else { return "a fade is wrong." }
                 if c.loop != 0 {
                     guard c.loop >= Limits.shortestLoop(rate), c.loop <= size - c.offset, (0..<c.loop).contains(c.phase) else { return "a repeated piece is wrong." }
                 } else { guard c.phase == 0, c.length <= size - c.offset else { return "a clip is longer than its sound." } }

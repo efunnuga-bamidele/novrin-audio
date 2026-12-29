@@ -83,6 +83,8 @@ final class Ear: SoundOutput, @unchecked Sendable {
     private var pull: Pull?, taken = 0, rate = 48_000, isLive: Bool, began = 0.0
     /// Seconds by which this device's clock runs away, for each second.
     var drift = 0.0
+    /// The clock goes by the samples taken and not by the time of day, so that a busy Mac does not look like a device that stands still.
+    var isEven = false
     var start0: Double { lock.withLock { began } }
     init(live: Bool = false) { isLive = live }
     func start(rate: Int, pull: @escaping Pull) throws {
@@ -115,7 +117,7 @@ final class Ear: SoundOutput, @unchecked Sendable {
             let m = min(k, count)
             var l = [Float](repeating: 0, count: m), r = l
             guard let p = lock.withLock({ pull }) else { break }
-            p(&l, &r, m, Transport.clock)
+            p(&l, &r, m, isEven ? lock.withLock { taken += m; return began + Double(taken - m) / Double(rate) } : Transport.clock)
             a += l; b += r
         }
         return (a, b)

@@ -83,8 +83,8 @@ private struct ClipTab: View {
         }
         Dial("Volume", c.gain, Limits.gain, "dB", end: model.endStep) { v in model.change(c.id, "Volume of Clip") { $0.gain = v } }
         HStack(spacing: 10) {
-            ValueEntry("Fade in", time: c.fadeIn, rate: r) { n in model.change(c.id, "Fade In") { $0.fadeIn = min(n, $0.length) } }
-            ValueEntry("Fade out", time: c.fadeOut, rate: r) { n in model.change(c.id, "Fade Out") { $0.fadeOut = min(n, $0.length) } }
+            ValueEntry("Fade in", time: c.inLength, rate: r) { n in model.change(c.id, "Fade In") { $0.inLength = n } }
+            ValueEntry("Fade out", time: c.outLength, rate: r) { n in model.change(c.id, "Fade Out") { $0.outLength = n } }
         }
         Switch("Repeat, drag the end to make it longer", c.loop > 0) { on in model.attempt(on ? "Repeat Clip" : "Stop Repeating") { $0.setLoop(c.id, on) } }
         Line()

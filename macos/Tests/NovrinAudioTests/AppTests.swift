@@ -47,6 +47,20 @@ private func tone(_ seconds: Double, _ a: Float = 0.2) -> [Float] { (0..<Int(sec
         #expect(m.project == full && m.said.contains("x.wav"))
         #expect(d.names(Store.sounds(d.keeper.url)).filter { $0.hasSuffix(".caf") }.count == 2)
     }
+    /// When the other tracks stood still during a recording, the user hears of it.
+    @Test func aStandstillIsSaid() async throws {
+        for stumbles in [false, true] {
+            let d = try Desk(), m = d.model
+            await m.bring([try d.file("A.wav", [tone(5)])])
+            m.addTrack()
+            m.record()
+            await d.until("recording") { m.isRecording && m.recorder.frames > 24_000 && d.out.loudest > 0 }
+            if stumbles { d.out.stumble(0.2); let n = m.recorder.frames; await d.until("goes on") { m.recorder.frames > n + 14_400 } }
+            m.stopRecording()
+            await d.until("taken") { m.project.sounds.count > 1 && !m.isRecording && m.said.contains("Recorded") }
+            #expect(m.said.contains("stood still") == stumbles, "\(m.said)")
+        }
+    }
     /// “2” on the way to “24” leaves no marks, and typing is one step.
     @Test func typingIsOneStep() async throws {
         let d = try Desk(), m = d.model

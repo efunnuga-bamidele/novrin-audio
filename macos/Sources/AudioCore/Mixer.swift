@@ -7,31 +7,44 @@ public typealias Sources = @Sendable (Int) -> (any SampleSource)?
 struct Woven {
     let clip: Clip, source: (any SampleSource)?, gain: Float
     var fadeIn = 0, fadeOut = 0, isLineIn = false, isLineOut = false
+    /// How much of a fade lies outside of the clip, and what an edge needs besides so that it does not click.
+    var done = 0, rest = 0, edgeIn = 0, edgeOut = 0
 
     static func weave(_ all: [Clip], _ rate: Int, _ sources: Sources) -> [Woven] {
         let clips = all.filter { !$0.isOff }
-        var out = clips.map { Woven(clip: $0, source: sources($0.sound), gain: Float(AudioCore.gain($0.gain)), fadeIn: $0.fadeIn, fadeOut: $0.fadeOut) }
+        var out = clips.map { Woven(clip: $0, source: sources($0.sound), gain: Float(AudioCore.gain($0.gain)), fadeIn: $0.fadeIn, fadeOut: $0.fadeOut, done: $0.fadeInDone, rest: $0.fadeOutRest) }
         let short = rate / 500
         var ends: [Int: [Int]] = [:], starts: [Int: [Int]] = [:], open: [Int] = []
         for (i, c) in clips.enumerated() { ends[c.end, default: []].append(i); starts[c.start, default: []].append(i) }
         /// `b` goes on where `a` stops, as if there were no cut.
         func goesOn(_ a: Clip, _ b: Clip) -> Bool {
-            a.sound == b.sound && a.gain == b.gain && a.fadeOut == 0 && b.fadeIn == 0 && a.loop == b.loop && (a.loop == 0 || a.offset == b.offset) && a.source(a.length) == b.source(0)
+            a.sound == b.sound && a.gain == b.gain && a.fadesGoOn(b) && a.loop == b.loop && (a.loop == 0 || a.offset == b.offset) && a.source(a.length) == b.source(0)
         }
         for (i, c) in clips.enumerated() {
             let size = out[i].source?.length ?? .max
-            if c.source(0) != 0, !(ends[c.start] ?? []).contains(where: { goesOn(clips[$0], c) }) { out[i].fadeIn = max(out[i].fadeIn, min(short, c.length / 2)) }
-            if c.source(c.length - 1) + 1 != size, !(starts[c.end] ?? []).contains(where: { goesOn(c, clips[$0]) }) { out[i].fadeOut = max(out[i].fadeOut, min(short, c.length / 2)) }
+            if c.source(0) != 0, !(ends[c.start] ?? []).contains(where: { goesOn(clips[$0], c) }) { if out[i].done > 0 { out[i].edgeIn = min(short, c.length / 2) } else { out[i].fadeIn = max(out[i].fadeIn, min(short, c.length / 2)) } }
+            if c.source(c.length - 1) + 1 != size, !(starts[c.end] ?? []).contains(where: { goesOn(c, clips[$0]) }) { if out[i].rest > 0 { out[i].edgeOut = min(short, c.length / 2) } else { out[i].fadeOut = max(out[i].fadeOut, min(short, c.length / 2)) } }
             open.removeAll { clips[$0].end <= c.start }
             for k in open where clips[k].start < c.start && clips[k].end < c.end {
                 // Two clips that overlap in part cross over
-                let p = clips[k], n = p.end - c.start, same = p.sound == c.sound && p.loop == 0 && c.loop == 0 && p.offset - p.start == c.offset - c.start && p.gain == c.gain
-                if n >= out[i].fadeIn { out[i].fadeIn = n; out[i].isLineIn = same }
-                if n >= out[k].fadeOut { out[k].fadeOut = n; out[k].isLineOut = same }
+                let p = clips[k], n = p.end - c.start, same = p.isSamePlace(c)
+                if n >= out[i].fadeIn { out[i].fadeIn = n; out[i].done = 0; out[i].edgeIn = 0; out[i].isLineIn = same }
+                if n >= out[k].fadeOut { out[k].fadeOut = n; out[k].rest = 0; out[k].edgeOut = 0; out[k].isLineOut = same }
             }
             open.append(i)
         }
         return out
+    }
+}
+
+extension Clip {
+    /// Both play the same place of the same sound at the same time.
+    func isSamePlace(_ b: Clip) -> Bool { sound == b.sound && loop == 0 && b.loop == 0 && offset - start == b.offset - b.start && gain == b.gain }
+    /// Whether the fades of this one go on in `b`, which begins where this one ends.
+    func fadesGoOn(_ b: Clip) -> Bool {
+        let isOut = fadeOut > fadeOutRest && fadeOutRest > 0, isIn = fadeIn - fadeInDone > length
+        guard isOut || fadeOut == 0, isOut ? b.fadeOut == fadeOut && b.fadeOutRest + b.length == fadeOutRest : b.fadeOut - b.fadeOutRest <= b.length else { return false }
+        return isIn ? b.fadeIn == fadeIn && b.fadeInDone == fadeInDone + length : b.fadeIn == 0
     }
 }
 
@@ -63,11 +76,12 @@ struct ClipReader {
                 if !s.read(at, k, a, b) { isBroken = true }
                 if c.loop > 0 { join(c, s, at, k, a, b) }
                 let o = c.start + i - t
-                if i >= w.fadeIn, i + k <= c.length - w.fadeOut {
+                if i >= max(w.fadeIn - w.done, w.edgeIn), i + k <= c.length - max(w.fadeOut - w.rest, w.edgeOut) {
                     if w.gain == 1 { for j in 0..<k { l[o + j] += a[j]; r[o + j] += b[j] } } else { for j in 0..<k { l[o + j] += a[j] * w.gain; r[o + j] += b[j] * w.gain } }
                 } else {
                     for j in 0..<k {
-                        let g = w.gain * Self.fade(i + j, w.fadeIn, w.isLineIn) * Self.fade(c.length - 1 - i - j, w.fadeOut, w.isLineOut)
+                        var g = w.gain * Self.fade(w.done + i + j, w.fadeIn, w.isLineIn) * Self.fade(w.rest + c.length - 1 - i - j, w.fadeOut, w.isLineOut)
+                        if w.edgeIn > 0 || w.edgeOut > 0 { g *= Self.fade(i + j, w.edgeIn, false) * Self.fade(c.length - 1 - i - j, w.edgeOut, false) }
                         l[o + j] += a[j] * g; r[o + j] += b[j] * g
                     }
                 }
@@ -124,23 +138,21 @@ struct Fader: Equatable {
 }
 struct SmoothFader {
     private(set) var now: Fader
-    private var old: Fader?, left = 0
+    private var left = 0, from: (l: Float, r: Float) = (0, 0), last: (l: Float, r: Float)?
     private let ramp: Int
     init(_ f: Fader, _ rate: Int) { now = f; ramp = rate / 100 }
     mutating func set(_ f: Fader) {
         guard f != now else { return }
-        // A change during a change goes on from the newer one; both are 10 ms long at most
-        old = now; now = f; left = ramp
+        now = f
+        // From where it is now, also in the middle of another change. Before the first sound there is nothing to go on from
+        if let last { from = last; left = ramp }
     }
     mutating func apply(_ t: Int, _ n: Int, _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>) {
-        withUnsafeTemporaryAllocation(of: Float.self, capacity: 4 * n) { x in
-            let a = x.baseAddress!, b = a + n, c = b + n, d = c + n
+        withUnsafeTemporaryAllocation(of: Float.self, capacity: 2 * n) { x in
+            let a = x.baseAddress!, b = a + n
             now.fill(t, n, a, b)
-            if let old {
-                old.fill(t, n, c, d)
-                for i in 0..<n where left > 0 { let w = Float(left) / Float(ramp); a[i] += (c[i] - a[i]) * w; b[i] += (d[i] - b[i]) * w; left -= 1 }
-                if left == 0 { self.old = nil }
-            }
+            if left > 0 { for i in 0..<n where left > 0 { let w = Float(left) / Float(ramp); a[i] += (from.l - a[i]) * w; b[i] += (from.r - b[i]) * w; left -= 1 } }
+            if n > 0 { last = (a[n - 1], b[n - 1]) }
             for i in 0..<n { l[i] *= a[i]; r[i] *= b[i] }
         }
     }
@@ -158,7 +170,7 @@ final class TrackRenderer: @unchecked Sendable {
     var isBroken: Bool { clips.isBroken }
 
     /// `untilNoise`: only the steps before the noise reduction, to measure the noise.
-    init(_ t: Track, _ rate: Int, _ sources: Sources, isHeard: Bool, isBefore: Bool = false, untilNoise: Bool = false, at start: Int) {
+    init(_ t: Track, _ rate: Int, _ sources: Sources, isHeard: Bool, isBefore: Bool = false, untilNoise: Bool = false, at start: Int, goesOn: () -> Bool = { true }) {
         id = t.id
         clips = ClipReader(t.clips, rate, sources)
         fader = SmoothFader(untilNoise ? Fader(volume: 0) : Fader(t, isHeard: isHeard), rate)
@@ -167,7 +179,7 @@ final class TrackRenderer: @unchecked Sendable {
         // Warm up: from so far back that nothing earlier matters. Before the project there is only silence
         let memory = stages.reduce(0) { $0 + $1.memory }, from = max(start - memory, min(0, start))
         time = from - latency
-        if !stages.isEmpty { skip(to: start) } else { time = start }
+        if !stages.isEmpty { skip(to: start, goesOn: goesOn) } else { time = start }
     }
     deinit { a.deallocate(); b.deallocate() }
 
@@ -184,9 +196,9 @@ final class TrackRenderer: @unchecked Sendable {
         return s
     }
     func set(_ f: Fader) { fader.set(f) }
-    func skip(to t: Int) {
+    func skip(to t: Int, goesOn: () -> Bool = { true }) {
         withUnsafeTemporaryAllocation(of: Float.self, capacity: 2 * Self.most) { x in
-            while time < t { let n = min(Self.most, t - time); raw(n, x.baseAddress!, x.baseAddress! + Self.most) }
+            while time < t, goesOn() { let n = min(Self.most, t - time); raw(n, x.baseAddress!, x.baseAddress! + Self.most) }
         }
     }
     private func raw(_ n: Int, _ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>) {
@@ -238,8 +250,8 @@ public final class Mixer: @unchecked Sendable {
     /// The most the limiter has turned down, in dB.
     public var limited: Double { decibels(Double(master.limiter?.least ?? 1)) }
 
-    /// `boost`: more volume for the master, in dB. `all`: also tracks that are not heard, because that can change while playing.
-    public init(_ p: Project, _ sources: Sources, at start: Int = 0, isBefore: Bool = false, boost: Double = 0, all: Bool = false, only: Int? = nil) {
+    /// `boost`: more volume for the master, in dB. `all`: also tracks that are not heard, because that can change while playing. `goesOn`: false when nobody waits for it any more; then it is of no use.
+    public init(_ p: Project, _ sources: Sources, at start: Int = 0, isBefore: Bool = false, boost: Double = 0, all: Bool = false, only: Int? = nil, goesOn: @escaping @Sendable () -> Bool = { true }) {
         rate = p.rate
         var m = p.master
         m.volume += boost
@@ -248,16 +260,30 @@ public final class Mixer: @unchecked Sendable {
         time = start
         work = .allocate(capacity: 1)
         let from = max(start - master.memory, min(0, start)) - master.latency
-        for t in p.tracks where only.map({ $0 == t.id }) ?? (all || p.isHeard(t)) {
-            tracks.append(TrackRenderer(t, p.rate, sources, isHeard: only != nil || p.isHeard(t), isBefore: isBefore, at: from + master.latency))
-        }
+        let which = p.tracks.filter { t in only.map { $0 == t.id } ?? (all || p.isHeard(t)) }, heard = which.map { only != nil || p.isHeard($0) }, first = from + master.latency, rate = p.rate
+        // Each by itself: the warm-up of many tracks takes long
+        let made = Made(which.count)
+        DispatchQueue.concurrentPerform(iterations: which.count) { i in made.put(i, TrackRenderer(which[i], rate, sources, isHeard: heard[i], isBefore: isBefore, at: first, goesOn: goesOn)) }
+        tracks = made.all
         if master.latency > 0 {
             time = from
             let n = 4096
-            withUnsafeTemporaryAllocation(of: Float.self, capacity: 2 * n) { x in while time < start { next(min(n, start - time), x.baseAddress!, x.baseAddress! + n) } }
+            withUnsafeTemporaryAllocation(of: Float.self, capacity: 2 * n) { x in while time < start, goesOn() { next(min(n, start - time), x.baseAddress!, x.baseAddress! + n) } }
         }
     }
     deinit { work.deallocate() }
+    private final class Made: @unchecked Sendable {
+        private let lock = NSLock()
+        private var x: [TrackRenderer?]
+        init(_ n: Int) { x = Array(repeating: nil, count: n) }
+        func put(_ i: Int, _ t: TrackRenderer) { lock.withLock { x[i] = t } }
+        var all: [TrackRenderer] { x.compactMap { $0 } }
+    }
+    /// Volume, pan, mute and solo as in this project, also for tracks that are about to take over.
+    func setFaders(_ p: Project) {
+        for t in tracks + (coming?.tracks ?? []) { if let x = p.track(t.id) { t.set(Fader(x, isHeard: p.isHeard(x))) } }
+        master.set(volume: p.master.volume)
+    }
 
     /// Track time runs ahead of `time` by what the limiter needs.
     var trackTime: Int { time + master.latency }

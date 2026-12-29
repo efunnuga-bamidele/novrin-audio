@@ -78,14 +78,34 @@ private func random(_ seed: UInt64) -> Studio {
 
 @Suite struct MixTests {
     @Test(arguments: 1...60) func sameAsTheSimpleSum(_ seed: Int) {
-        var s = random(UInt64(seed)), g = Random(UInt64(seed) + 99)
+        var s = random(UInt64(seed)), g = Random(UInt64(seed) + 99), pick = Steady(seed)
         #expect(s.p.problem == nil)
-        // Also after splits, which leave the neighbours to each other
-        if seed % 2 == 0 { for _ in 0..<4 { s.p.split(at: g.int(1..<9000)) } }
-        let n = 14_000, want = simple(s, n), got = s.render(0, n, pieces: [1, 700, 63, 4096, 333])
+        let n = 14_000, want = simple(s, n)
+        // Splits change nothing that is heard, also in fades and where clips cross over. Not at the very edge, where there is no room for the 2 ms
+        if seed % 2 == 0 {
+            for _ in 0..<6 {
+                let t = g.int(1..<9000), clips = s.p.tracks.flatMap(\.clips)
+                guard clips.allSatisfy({ abs($0.start - t) > 200 && abs($0.end - t) > 200 }) else { continue }
+                let one = clips.filter { $0.start < t && t < $0.end && !$0.isOff }.randomElement(using: &pick)?.id
+                s.p.split(at: t, clips: g.next() < 0.5 ? one.map { [$0] } : nil)
+            }
+            #expect(s.p.problem == nil)
+        }
+        let got = s.render(0, n, pieces: [1, 700, 63, 4096, 333])
         var worst = 0.0
         for i in 0..<n { worst = max(worst, abs(want.l[i] - Double(got.0[i])), abs(want.r[i] - Double(got.1[i]))) }
         #expect(worst < 2e-6)
+    }
+    /// Pulled around quickly, the volume never jumps, whatever the rate.
+    @Test func fadersNeverJump() {
+        var f = SmoothFader(Fader(volume: 0), 96_000), last: Float = 1, worst: Float = 0
+        for k in 0..<40 {
+            var l = [Float](repeating: 1, count: 512), r = l
+            f.apply(k * 512, 512, &l, &r)
+            for x in l { worst = max(worst, abs(x - last)); last = x }
+            f.set(Fader(volume: k % 2 == 0 ? -60 : 0))
+        }
+        #expect(worst < 0.002)
     }
     @Test func bitForBitWhenNothingIsSet() {
         let x = Made.noise(-16, 30_000)
@@ -204,3 +224,5 @@ private func random(_ seed: UInt64) -> Studio {
         #expect(s.render(0, 5000).0.allSatisfy { $0 == 0 })
     }
 }
+
+private struct Steady: RandomNumberGenerator { var x: UInt64; init(_ s: Int) { x = UInt64(s) }; mutating func next() -> UInt64 { x = x &* 6364136223846793005 &+ 1442695040888963407; return x ^ x >> 31 } }

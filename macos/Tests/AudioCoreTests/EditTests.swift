@@ -23,6 +23,49 @@ import Testing
         s.p.split(at: 33_333); s.p.split(at: 60_000)
         #expect(s.p.problem == nil && s.render(0, 95_000) == looped)
     }
+    /// Outside of what is taken out, nothing changes, although the cut goes through a fade.
+    @Test func cutsInsideFades() {
+        var s = one()
+        let id = s.p.tracks[0].clips[0].id
+        s.p.change(clip: id) { $0.fadeIn = 40_000; $0.fadeOut = 40_000 }
+        let old = s.render(0, 100_000).0
+        s.p.cut(20_000, 22_000, closes: false); s.p.cut(70_000, 72_000, closes: false)
+        let new = s.render(0, 100_000).0
+        for i in [0..<19_900, 22_100..<69_900, 72_100..<100_000] { #expect(Array(old[i]) == Array(new[i])) }
+        #expect(new[20_000..<22_000].allSatisfy { $0 == 0 } && s.p.problem == nil && (try? FileFormat.read(FileFormat.write(s.p))) == s.p)
+        // Shown and set as what lies in the clip
+        let c = s.p.tracks[0].clips[1]
+        #expect(c.start == 22_000 && c.inLength == 19_000)
+        s.p.change(clip: c.id) { $0.inLength = 100 }
+        #expect(s.p.clip(c.id).map { $0.fadeIn == 100 && $0.fadeInDone == 0 } == true)
+    }
+    @Test func deletingClipsAndClosing() {
+        var s = Studio([Made.noise(-20, 96_000)], tracks: 1)
+        func put(_ a: Int, _ n: Int) -> Int { let id = s.p.place(s.p.sounds[0], on: s.p.tracks[0].id, at: a)!; s.p.change(clip: id) { $0.length = n }; return id }
+        let a = put(0, 10_000), b = put(8000, 10_000), c = put(18_000, 30_000), start = s.p
+        // Both that overlap: the next one moves up whole
+        s.p.deleteClosing([a, b])
+        #expect(s.p.tracks[0].clips.map(\.id) == [c] && s.p.clip(c).map { $0.start == 0 && $0.length == 30_000 && $0.offset == 0 } == true)
+        // Only one: the other keeps its end
+        s.p = start
+        s.p.deleteClosing([b])
+        #expect(s.p.clip(a)?.length == 10_000 && s.p.clip(c).map { $0.start == 10_000 && $0.length == 30_000 } == true)
+        // A take that is switched off stays whole
+        s.p = start
+        s.p.change(clip: a) { $0.isOff = true }
+        s.p.deleteClosing([b])
+        #expect(s.p.clip(a).map { $0.length == 10_000 && $0.isOff } == true)
+    }
+    @Test func linesKeepTheirHeight() {
+        var s = one()
+        s.p.tracks[0].line = [Point(50_000, -12)]
+        s.p.cut(40_000, 60_000, closes: true)
+        #expect([0, 40_000, 90_000].allSatisfy { s.p.tracks[0].lineDB(at: $0) == -12 })
+        s.p.tracks[0].line = [Point(0, 0), Point(40_000, -40)]
+        s.p.insertSilence(10_000, at: 20_000)
+        let t = s.p.tracks[0]
+        #expect(t.lineDB(at: 10_000) == -10 && t.lineDB(at: 20_000) == -20 && t.lineDB(at: 30_000) == -20 && t.lineDB(at: 40_000) == -30 && s.p.problem == nil)
+    }
     @Test func cuttingTimeOut() {
         var s = one()
         s.p.markers = [Marker(id: 90, at: 500, name: "a"), Marker(id: 91, at: 21_000, name: "b"), Marker(id: 92, at: 60_000, name: "c")]

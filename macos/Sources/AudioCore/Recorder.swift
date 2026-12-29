@@ -267,8 +267,9 @@ private final class Once<T>: @unchecked Sendable {
             frames = s.frames
             level = file.level()
             picture = file.picture
-            if start == nil, let c = s.firstClock {
-                if let t = transport?.time(atClock: c) { first = Int(t.rounded()); begin(first!) } else if transport == nil || now - began > 2 { begin(from) }
+            if first == nil, let c = s.firstClock {
+                // While the other tracks are being prepared, the place is only a guess. It is put right with their first sound
+                if let t = transport?.time(atClock: c) { first = Int(t.rounded()); begin(first!) } else if start == nil, transport == nil || now - began > 2 { begin(from) }
             }
             if let why = away() { return stop(why) }
             if let why = s.failure { return stop(.failed(why)) }
@@ -293,7 +294,9 @@ private final class Once<T>: @unchecked Sendable {
         input.stop()
         // As long as the other tracks still play, the clocks can be compared
         let s = file.state
-        if start == nil, let c = s.firstClock { begin(transport?.time(atClock: c).map { Int($0.rounded()) } ?? from) }
+        if first == nil, let c = s.firstClock {
+            if let t = transport?.time(atClock: c) { first = Int(t.rounded()); begin(first!) } else if start == nil { begin(from) }
+        }
         var span: Int?
         if let t = transport, t.heard().gaps == 0, let a = first, let y = t.time(atClock: s.endClock) { span = Int(y.rounded()) - a }
         let seen = s.endClock
