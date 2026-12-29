@@ -5,14 +5,15 @@ import Foundation
 public enum Store {
     /// What was in `project.json` when the app last read or wrote it.
     public struct Stamp: Equatable, Sendable {
-        let digest: String
+        public let digest: String
         init(_ data: Data) { digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
-        init(digest: String) { self.digest = digest }
+        public init(digest: String) { self.digest = digest }
     }
     public enum Over: Sendable { case known(Stamp), anything }
     /// A recording that the project does not know, because the app stopped before.
     public struct Found: Equatable, Sendable, Identifiable {
         public var file: String, length: Int, channels: Int, place: Place?
+        public init(file: String, length: Int, channels: Int, place: Place?) { self.file = file; self.length = length; self.channels = channels; self.place = place }
         public var id: String { file }
     }
     public struct Loaded: Sendable { public var project: Project, stamp: Stamp, found: [Found] }
@@ -112,8 +113,8 @@ public enum Store {
     private static func sync(_ folder: URL) { let fd = Darwin.open(folder.path, O_RDONLY | O_CLOEXEC); if fd >= 0 { fsync(fd); close(fd) } }
 
     /// A copy of a project with all its sounds at a new place. Under a hidden name until everything is there.
-    /// `replaces`: the user has agreed; what is there goes to the Trash.
-    public static func copy(_ p: Project, from old: URL, to place: URL, replaces: Bool, progress: (Double) -> Bool = { _ in true }) throws(Trouble) -> Stamp {
+    /// `replaces`: the user has agreed; what is there goes to the Trash. `extra`: recordings that a crash left behind and that the project does not know yet.
+    public static func copy(_ p: Project, from old: URL, to place: URL, replaces: Bool, extra: [String] = [], progress: (Double) -> Bool = { _ in true }) throws(Trouble) -> Stamp {
         let parent = place.deletingLastPathComponent(), hidden = parent.appendingPathComponent(".\(UUID().uuidString).saving"), name = place.deletingPathExtension().lastPathComponent
         // Inside itself it would never end, and a project in a project is lost to the eye
         guard !place.deletingLastPathComponent().pathComponents.contains(where: { $0.lowercased().hasSuffix("." + FileFormat.ending) }) else { throw Trouble(.disk, "A project cannot be saved inside another project.") }
@@ -140,6 +141,13 @@ public enum Store {
             let peaks = from.deletingPathExtension().appendingPathExtension("peaks")
             if access(peaks.path, F_OK) == 0 { _ = copyfile(peaks.path, to.deletingPathExtension().appendingPathExtension("peaks").path, nil, copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA | COPYFILE_EXCL)) }
         }
+        for f in extra where !p.sounds.contains(where: { $0.file == f }) {
+            for e in ["caf", "place"] {
+                let from = sounds(old).appendingPathComponent(f).deletingPathExtension().appendingPathExtension(e), to = sounds(hidden).appendingPathComponent(from.lastPathComponent)
+                guard lstat(from.path, &a) == 0, a.st_mode & S_IFMT == S_IFREG else { continue }
+                guard copyfile(from.path, to.path, nil, copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA | COPYFILE_EXCL)) == 0 else { throw Trouble(.disk, "A recording that was left over could not be copied: \(reason()).") }
+            }
+        }
         sync(hidden)
         if renamex_np(hidden.path, place.path, UInt32(RENAME_EXCL)) == 0 { done = true; sync(parent); return stamp }
         let e = errno
@@ -153,7 +161,7 @@ public enum Store {
             guard rename(hidden.path, place.path) == 0 else { let e = errno; rename(aside.path, place.path); throw Trouble(.disk, "The project could not be saved: \(reason(e)).") }
             done = true
             sync(parent)
-            try? FileManager.default.trashItem(at: aside, resultingItemURL: nil)
+            _ = Bin.put(aside)
             return stamp
         }
         // Some servers do not know the careful way
@@ -163,6 +171,11 @@ public enum Store {
         sync(parent)
         return stamp
     }
+}
+
+/// Where things go that the user does not want any more. Tests put them somewhere else than into the user's Trash.
+public enum Bin {
+    public nonisolated(unsafe) static var put: @Sendable (URL) -> Bool = { (try? FileManager.default.trashItem(at: $0, resultingItemURL: nil)) != nil }
 }
 
 /// Follows a project folder when it is moved or renamed while it is open.
@@ -200,7 +213,10 @@ public final class SoundBox: @unchecked Sendable {
 
 /// The app's own folder: projects that are not saved yet, and copies of the notes of open ones, for after a crash.
 public final class Den: @unchecked Sendable {
-    public struct Kept: Codable, Sendable { public var path: String, base: String, project: Project }
+    public struct Kept: Codable, Sendable {
+        public var path: String, base: String, project: Project
+        public init(path: String, base: String, project: Project) { self.path = path; self.base = base; self.project = project }
+    }
     public let folder: URL
     private let lock: Int32
     var projects: URL { folder.appendingPathComponent("Projects", isDirectory: true) }
