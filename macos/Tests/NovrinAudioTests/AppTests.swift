@@ -104,6 +104,52 @@ private func tone(_ seconds: Double, _ a: Float = 0.2) -> [Float] { (0..<Int(sec
         #expect(m.said.contains("microphone was gone") && m.project.length > 5000 && m.project.tracks.count == 1)
         #expect(!d.mouth.isOpen)
     }
+    /// 64 tracks are the most. What is refused is not called done.
+    @Test func whatIsRefusedIsNotCalledDone() async throws {
+        let d = try Desk(), m = d.model, u = try d.file("x.wav", [tone(1)])
+        await m.bring([u])
+        let sounds = Store.sounds(d.keeper.url), left = Project.newSoundName(isRecording: true)
+        try FileManager.default.copyItem(at: sounds.appendingPathComponent(m.project.sounds[0].file), to: sounds.appendingPathComponent(left))
+        #expect(m.attempt("x") { while $0.tracks.count < Limits.tracks { $0.addTrack() } } == nil)
+        m.pick(track: m.project.tracks[0].id)
+        await d.saved()
+        m.setFound(try Store.load(d.keeper.url).found)
+        let old = m.project
+        await m.take(m.found[0])
+        #expect(m.project == old && m.found.count == 1 && m.said.contains("could not"))
+        await m.bring([u], at: 0)
+        #expect(m.project == old && m.said.contains("not brought in"))
+        #expect(d.names(sounds).filter { $0.hasSuffix(".caf") }.count == 2)
+        // Still there after moving to another place
+        let to = d.url.appendingPathComponent("Mine.naudio")
+        #expect(await d.keeper.save(as: to) == nil)
+        #expect(try Store.load(to).found.map(\.file) == [left])
+        m.deleteTrack(try #require(m.trackID))
+        // A name that is very long already
+        m.setFound([.init(file: left, length: 48_000, channels: 1, place: Place(start: 0, from: 0, track: String(repeating: "x", count: 300)))])
+        await m.take(m.found[0])
+        #expect(m.found.isEmpty && m.project.sounds.last?.file == left)
+    }
+    @Test func undoneRateKeepsTheSounds() async throws {
+        let d = try Desk(), m = d.model
+        m.go(to: 48_000); m.addMarker()
+        let marked = m.project
+        m.attempt("x") { $0.markers = [] }
+        m.attempt("Sample Rate") { $0.rate = 44_100 }
+        await m.bring([try d.file("A.wav", [tone(1)])])
+        for _ in 0..<3 { m.undo() }
+        #expect(m.project.rate == 44_100 && marked.rate == 48_000 && m.project.problem == nil)
+                #expect(m.project.markers.map(\.at) == [44_100])
+        await d.saved()
+        let l = try Store.load(d.keeper.url)
+        #expect(SoundBox().open(l.project.sounds[0], in: d.keeper.url, rate: l.project.rate) == nil)
+    }
+    /// Also from another window.
+    @Test func ownFilesAreRemembered() async throws {
+        let d = try Desk(), u = try d.file("A.wav", [tone(1)])
+        await d.model.bring([u])
+        #expect(Exporter.refusal(u, sources: AudioModel.origins, known: AudioModel.originIDs) != nil)
+    }
     @Test func deletingClosesTheGap() async throws {
         let d = try Desk(), m = d.model
         await m.bring([try d.file("A.wav", [tone(3)]), try d.file("B.wav", [tone(3)])])
@@ -239,7 +285,76 @@ private func tone(_ seconds: Double, _ a: Float = 0.2) -> [Float] { (0..<Int(sec
         let to = d.url.appendingPathComponent("Mine.naudio")
         #expect(await d.keeper.save(as: to) == nil)
         #expect(try Store.load(to).found.map(\.file) == [left])
-        m.take(found[0])
+        await m.take(found[0])
         #expect(m.found.isEmpty && m.project.tracks.last?.clips.count == 1 && m.project.sounds.count == 2)
+    }
+}
+
+@Suite(.serialized) @MainActor struct AppTests {
+    private func app() -> AppDelegate { let a = AppDelegate(); a.makeOutput = { Hush() }; a.makeInput = { Pretend() }; a.patience = 5; return a }
+    private func voice(_ d: Desk, _ x: DocumentWindow) async throws { await x.model.bring([try d.file("\(UUID().uuidString).wav", [tone(0.5)])]) }
+
+    /// Cancelling the end leaves every project where it is.
+    @Test func quittingIsAllOrNothing() async throws {
+        let d = try Desk(), a = app()
+        await a.start(d.url.appendingPathComponent("app"), shows: false)
+        await a.new(shows: false)
+        try #require(a.documents.count == 2)
+        for x in a.documents { try await voice(d, x) }
+        let urls = a.documents.map(\.keeper.url)
+        a.documents[0].ask = { _ in .alertThirdButtonReturn }
+        a.documents[1].ask = { _ in .alertSecondButtonReturn }
+        #expect(await a.mayEnd() == false)
+        for (x, u) in zip(a.documents, urls) { #expect(x.keeper.url == u && (try? Store.load(u)) != nil) }
+        a.documents[1].ask = { _ in .alertThirdButtonReturn }
+        #expect(await a.mayEnd())
+        #expect(urls.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+    }
+    /// The disk of a project is away at the start: its changes wait for it.
+    @Test func changesWaitForTheirDisk() async throws {
+        let d = try Desk(), folder = d.url.appendingPathComponent("app"), to = d.url.appendingPathComponent("Mine.naudio"), away = d.url.appendingPathComponent("away")
+        await d.model.bring([try d.file("A.wav", [tone(1)])])
+        #expect(await d.keeper.save(as: to) == nil)
+        let l = try Store.load(to)
+        var p = l.project
+        p.info.title = "Changed"
+        do { let den = try #require(Den(folder)); try den.keep(.init(path: to.path, base: l.stamp.digest, project: p), "one") }
+        try FileManager.default.moveItem(at: to, to: away)
+        let a = app()
+        await a.start(folder, shows: false)
+        #expect(a.documents.count == 1 && a.documents[0].model.showsStart)
+        #expect(a.den?.left().count == 1)
+        try FileManager.default.moveItem(at: away, to: to)
+        #expect(await a.open(to, shows: false) == nil)
+        let x = try #require(a.documents.last)
+        #expect(x.model.project == p && x.keeper.hasUnsaved)
+        #expect(await x.keeper.saveNow())
+        #expect(try Store.load(to).project == p)
+    }
+    /// Notes whose project was damaged come back at once, and the copy goes only when they are safe.
+    @Test func notesOfADamagedProject() async throws {
+        let d = try Desk(), folder = d.url.appendingPathComponent("app"), to = d.url.appendingPathComponent("Mine.naudio")
+        var p = Project()
+        _ = try Store.create(to, p)
+        p.addTrack("Voice")
+        do { let den = try #require(Den(folder)); try den.keep(.init(path: to.path, base: "x", project: p), "one") }
+        try Data("{".utf8).write(to: to.appendingPathComponent("project.json"))
+        let a = app()
+        await a.start(folder, shows: false)
+        let x = try #require(a.documents.last)
+        #expect(x.model.project == p && a.den?.left().isEmpty == true)
+        #expect(try Store.load(x.keeper.url).project == p)
+        #expect(try Data(contentsOf: to.appendingPathComponent("project.json")) == Data("{".utf8))
+    }
+    /// A recording that cannot be read is not thrown away with an empty project.
+    @Test func emptyProjectsWithRecordingsGoToTheTrash() async throws {
+        let d = try Desk(), folder = d.url.appendingPathComponent("app")
+        let u: URL
+        do { let den = try #require(Den(folder)); u = den.newPlace() }
+        _ = try Store.create(u, Project())
+        try Data("odd".utf8).write(to: Store.sounds(u).appendingPathComponent(Project.newSoundName(isRecording: true)))
+        let a = app()
+        await a.start(folder, shows: false)
+        #expect(d.names(folder.appendingPathComponent("Projects")).contains { $0.hasPrefix("trashed") })
     }
 }

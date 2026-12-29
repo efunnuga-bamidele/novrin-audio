@@ -35,47 +35,93 @@ import UniformTypeIdentifiers
             if shows { alert("Novrin Audio is running already.", "Two copies cannot use the same folder at once. Close the other one first."); NSApp.terminate(nil) }
             return
         }
-        look = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in Task { @MainActor in self?.followLook() } }
+        look = NSApplication.shared.observe(\.effectiveAppearance) { [weak self] _, _ in Task { @MainActor in self?.followLook() } }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.documents.forEach { if $0.model.isRecording { $0.model.stopRecording(.asleep) } } } }
-        await recover(den, shows: shows)
+        await recoverHome(den, shows: shows)
         isReady = true
         for u in waiting { await open(u, shows: shows) }
         waiting = []
         if documents.isEmpty { await new(shows: shows) }
         if shows { NSApp.activate() }
+        // Last, because their disks may take long or not answer
+        await recoverOthers(den, shows: shows)
     }
-    /// Projects without a place, and changes that did not get into their project before the app stopped.
-    private func recover(_ den: Den, shows: Bool) async {
-        let (kept, homes) = await Recorder.apart { (den.left(), den.unsaved()) }
-        var open = Set<String>()
-        for (slot, k) in kept {
-            let url = URL(fileURLWithPath: k.path, isDirectory: true)
-            let l = await Recorder.apart { Result { try Store.load(url) } }
-            open.insert(url.resolvingSymlinksInPath().path)
-            switch l {
-            case .success(let l) where l.project == k.project && !den.isOurs(url):
-                // It had been saved after all
-                den.forget(slot)
+    /// How long a disk may take to answer. Tests are less patient.
+    var patience = 20.0
+    /// Asks the user. Tests answer by themselves.
+    var ask: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+    private func path(_ u: URL) -> String { u.resolvingSymlinksInPath().path }
+
+    /// Projects without a place.
+    private func recoverHome(_ den: Den, shows: Bool) async {
+        let (kept, homes) = await Recorder.apart { (den.left().filter { den.isOurs(URL(fileURLWithPath: $0.kept.path, isDirectory: true)) }, den.unsaved()) }
+        var unreadable: [URL] = []
+        for u in homes {
+            let k = kept.first { path(URL(fileURLWithPath: $0.kept.path, isDirectory: true)) == path(u) }
+            switch await Recorder.apart({ Result { try Store.load(u) } }) {
             case .success(let l):
-                // With the stamp from then: if something else changed the project since, the user is asked
-                let d = make(k.project, url, den.isOurs(url) ? l.stamp : Store.Stamp(digest: k.base), slot: slot, unsaved: true, shows: shows)
+                if k == nil, l.project.sounds.isEmpty, l.found.isEmpty, l.project.tracks.allSatisfy({ $0.clips.isEmpty }) { await remove(u, den); continue }
+                let d = make(k?.kept.project ?? l.project, u, l.stamp, slot: k?.slot ?? UUID().uuidString, unsaved: k != nil, shows: shows)
                 d.model.setFound(l.found)
-                d.model.say("The app stopped before the last changes were saved. They are here again.")
+                d.model.say("This project was not saved when the app stopped. It is here again.")
             case .failure(let e):
-                // The notes are here, the folder is not: the project comes back in a new one, without its sounds
-                guard let home = await Recorder.apart({ () -> (URL, Store.Stamp)? in let u = den.newPlace(); return (try? Store.create(u, Project(rate: k.project.rate))).map { (u, $0) } }) else { continue }
-                let d = make(k.project, home.0, home.1, proposal: url.deletingPathExtension().lastPathComponent, unsaved: true, shows: shows)
-                den.forget(slot)
-                d.model.say("“\(url.lastPathComponent)” cannot be opened: \(reason(e)) What was kept of it is here, without its sounds.")
+                // The app stopped while it made the folder
+                if (e as? Trouble)?.kind == .gone, k == nil, !Store.hasRecordings(u) { den.remove(u) } else if let k { await withoutSounds(k, den, reason(e), shows: shows); unreadable.append(u) } else { unreadable.append(u) }
             }
         }
-        for u in homes where !open.contains(u.resolvingSymlinksInPath().path) {
-            guard let l = await Recorder.apart({ try? Store.load(u) }) else { continue }
-            if l.project.sounds.isEmpty, l.found.isEmpty, l.project.tracks.allSatisfy({ $0.clips.isEmpty }) { den.remove(u); continue }
-            let d = make(l.project, u, l.stamp, shows: shows)
-            d.model.setFound(l.found)
-            d.model.say("This project was not saved when the app stopped. It is here again.")
+        for k in kept where !homes.contains(where: { path($0) == path(URL(fileURLWithPath: k.kept.path, isDirectory: true)) }) { await withoutSounds(k, den, "It is not there.", shows: shows) }
+        if !unreadable.isEmpty, shows {
+            let a = NSAlert()
+            a.messageText = unreadable.count == 1 ? "A project that was not saved cannot be read." : "\(unreadable.count) projects that were not saved cannot be read."
+            a.informativeText = "They were not touched. Their recordings, if there are any, are in the folder “Sounds” inside them."
+            a.addButton(withTitle: "Later")
+            a.addButton(withTitle: "Show in Finder")
+            if ask(a) == .alertSecondButtonReturn { NSWorkspace.shared.activateFileViewerSelecting(unreadable) }
         }
+    }
+    private func remove(_ u: URL, _ den: Den) async { await Recorder.apart { if Store.hasRecordings(u) { Keeper.trash(u, named: "Novrin Audio, recordings left over") } else { den.remove(u) } } }
+    /// The notes are here, the folder is not: the project comes back in a new one, without its sounds.
+    private func withoutSounds(_ k: (slot: String, kept: Den.Kept), _ den: Den, _ why: String, shows: Bool) async {
+        let p = k.kept.project, url = URL(fileURLWithPath: k.kept.path, isDirectory: true)
+        guard let home = await Recorder.apart({ () -> (URL, Store.Stamp)? in let u = den.newPlace(); return (try? Store.create(u, p)).map { (u, $0) } }) else { return }
+        // The new folder has everything that the copy had
+        den.forget(k.slot)
+        make(p, home.0, home.1, proposal: den.isOurs(url) ? "Untitled" : url.deletingPathExtension().lastPathComponent, shows: shows).model.say("“\(url.lastPathComponent)” cannot be opened: \(why) What was kept of it is here, without its sounds.")
+    }
+    /// Changes that did not get into their project before the app stopped.
+    private func recoverOthers(_ den: Den, shows: Bool) async {
+        let kept = await Recorder.apart { den.left().filter { !den.isOurs(URL(fileURLWithPath: $0.kept.path, isDirectory: true)) } }, patience = patience
+        // All at the same time: one that does not answer holds up no other
+        let loads = kept.map { k in (k, Task { await Recorder.apart(within: patience) { Result { try Store.load(URL(fileURLWithPath: k.kept.path, isDirectory: true)) } } }) }
+        for (k, load) in loads {
+            let url = URL(fileURLWithPath: k.kept.path, isDirectory: true), l = await load.value
+            // Opened by the user meanwhile, with its changes
+            guard document(url) == nil else { continue }
+            switch l {
+            case .success(let l): again(k, url, l, den, shows: shows)
+            case .failure(let e as Trouble) where e.kind != .gone && e.kind != .disk: await withoutSounds(k, den, e.text, shows: shows)
+            default:
+                // Its disk may only be away
+                guard shows else { continue }
+                let a = NSAlert(), name = url.deletingPathExtension().lastPathComponent
+                a.messageText = "“\(name)” cannot be reached."
+                a.informativeText = "Its last changes were not saved when the app stopped. They are kept in the app’s own folder. If its disk is only not connected, choose Later: the changes come back when you open the project, or at the next start."
+                a.addButton(withTitle: "Later")
+                a.addButton(withTitle: "Open without Sounds")
+                if ask(a) == .alertSecondButtonReturn { await withoutSounds(k, den, "It cannot be reached.", shows: shows) }
+            }
+        }
+    }
+    /// A project with the changes that did not get into it.
+    @discardableResult private func again(_ k: (slot: String, kept: Den.Kept), _ url: URL, _ l: Store.Loaded, _ den: Den, shows: Bool) -> DocumentWindow {
+        let isSaved = l.project == k.kept.project
+        // It had been saved after all
+        if isSaved { den.forget(k.slot) }
+        // With the stamp from then: if something else changed the project since, the user is asked
+        let d = isSaved ? make(l.project, url, l.stamp, shows: shows) : make(k.kept.project, url, .init(digest: k.kept.base), slot: k.slot, unsaved: true, shows: shows)
+        d.model.setFound(l.found)
+        if !isSaved { d.model.say("The app stopped before the last changes were saved. They are here again.") }
+        return d
     }
 
     /// The tracks are light or dark like the Mac; the window around them is always dark.
@@ -100,6 +146,7 @@ import UniformTypeIdentifiers
         let d = DocumentWindow(m, Keeper(m, url, stamp, den: den, slot: slot, proposal: proposal, unsaved: unsaved))
         d.onClose = { [weak self] d in self?.documents.removeAll { $0 === d } }
         d.isOpenElsewhere = { [weak self, weak d] url in self?.document(url).map { $0 !== d } ?? false }
+        m.openAnother = { [weak self] u in Task { await self?.open(u, shows: shows) } }
         // Only one window is heard at a time
         m.onStart = { [weak self, weak m] in for o in self?.documents ?? [] where o.model !== m { o.model.isRecording ? o.model.stopRecording() : o.model.stop() } }
         let last = documents.last
@@ -124,14 +171,17 @@ import UniformTypeIdentifiers
             await d?.model.bring([url])
             return nil
         }
-        switch await Recorder.apart({ Result { try Store.load(url) } }) {
+        let den = den, all = await Recorder.apart { den?.left() ?? [] }, path = path(url)
+        let l = await Recorder.apart(within: patience) { Result { try Store.load(url) } } ?? .failure(Trouble(.slow, "Its disk does not answer."))
+        switch l {
         case .success(let l):
             // Twice asked for in a row
             if let d = document(url) { if shows { d.window.makeKeyAndOrderFront(nil) }; return nil }
             // A window that nobody has used makes room
             let empty = documents.count == 1 && documents[0].model.showsStart ? documents[0] : nil
-            make(l.project, url, l.stamp, shows: shows).model.setFound(l.found)
-            if let empty { await empty.keeper.throwAway(); empty.window.close() }
+            // Changes that did not get into it, because it could not be reached at the start
+            if let den, let k = all.first(where: { self.path(URL(fileURLWithPath: $0.kept.path, isDirectory: true)) == path }) { again(k, url, l, den, shows: shows) } else { make(l.project, url, l.stamp, shows: shows).model.setFound(l.found) }
+            if let empty { await empty.keeper.discard(); empty.window.close() }
             return nil
         case .failure(let e):
             if shows { alert("“\(url.lastPathComponent)” could not be opened.", reason(e)) }
@@ -144,13 +194,18 @@ import UniformTypeIdentifiers
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { if isReady, documents.isEmpty { Task { await new() } }; return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { isReady && !staysOpen }
     private var isEnding = false
+    /// Every window is asked. Only when all agreed something goes to the Trash.
+    func mayEnd() async -> Bool {
+        for d in documents { guard await d.mayClose() else { documents.forEach { $0.stay() }; return false } }
+        for d in documents { await d.leave() }
+        return true
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !documents.isEmpty else { return .terminateNow }
         guard !isEnding else { return .terminateLater }
         isEnding = true
         Task {
-            for d in documents { guard await d.mayClose() else { isEnding = false; NSApp.reply(toApplicationShouldTerminate: false); return } }
-            // Only now, when all agreed
+            guard await mayEnd() else { isEnding = false; NSApp.reply(toApplicationShouldTerminate: false); return }
             documents.forEach { $0.keeper.finish() }
             NSApp.reply(toApplicationShouldTerminate: true)
         }

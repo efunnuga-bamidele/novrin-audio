@@ -321,12 +321,13 @@ import AVFoundation
         guard let x = again.documents.first else { return say("its project is there again", false) }
         say("its project is there again, with the marker", x.model.project.tracks.map(\.name) == ["Voice"] && x.model.project.markers.map(\.at) == [96_000])
         say("and its recording, with at most a second missing", x.model.found.count == 1 && frames > 0 && x.model.found[0].length > frames - r)
-        if let f = x.model.found.first { x.model.take(f) }
+        if let f = x.model.found.first { await x.model.take(f) }
         say("it comes back at its place", x.model.found.isEmpty && x.model.one?.start == 96_000 && x.model.project.problem == nil)
         // Not wanted: to the Trash, not away
         x.ask = { _ in .alertThirdButtonReturn }
-        say("a project without a place goes to the Trash when I say so", await x.mayClose() && ((try? FileManager.default.contentsOfDirectory(atPath: bin.path)) ?? []).contains { $0.hasPrefix("Novrin Audio, not saved") })
-        for d in app.documents { _ = await d.mayClose() }
+        let goes = await x.mayClose(); await x.leave()
+        say("a project without a place goes to the Trash when I say so", goes && ((try? FileManager.default.contentsOfDirectory(atPath: bin.path)) ?? []).contains { $0.hasPrefix("Novrin Audio, not saved") })
+        for d in app.documents { _ = await d.mayClose(); await d.leave() }
     }
 }
 private extension NSObject {

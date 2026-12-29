@@ -27,6 +27,12 @@ public struct ExportSettings: Equatable, Sendable, Codable {
     }
 }
 
+/// A file, whatever it is called.
+public struct FileID: Hashable, Sendable {
+    let disk: Int32, number: UInt64
+    public init?(_ url: URL) { var s = stat(); guard stat(url.path, &s) == 0 else { return nil }; disk = s.st_dev; number = s.st_ino }
+}
+
 public enum Exporter {
     public struct Outcome: Sendable, Equatable {
         public var frames = 0, loudness: Double?, truePeak = -Double.infinity, limited = 0.0
@@ -35,9 +41,10 @@ public enum Exporter {
     }
 
     /// Whether an export may go there at all.
-    public static func refusal(_ url: URL, sources: [URL]) -> String? {
-        if url.deletingLastPathComponent().pathComponents.contains(where: { $0.lowercased().hasSuffix("." + FileFormat.ending) }) { return "An export cannot go into a project. Choose another folder." }
+    public static func refusal(_ url: URL, sources: [URL], known: Set<FileID> = []) -> String? {
+        if Store.isInProject(url) { return "An export cannot go into a project. Choose another folder." }
         var a = stat(), b = stat()
+        if let id = FileID(url), known.contains(id) { return "“\(url.lastPathComponent)” is a sound that you have imported. It is not replaced. Choose another name." }
         if stat(url.path, &a) == 0 { for s in sources where stat(s.path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino { return "“\(url.lastPathComponent)” is a sound that you have imported. It is not replaced. Choose another name." } }
         return nil
     }
@@ -66,6 +73,7 @@ public enum Exporter {
         defer { unlink(hidden.path) }
         let frames = Resampler.length(range.count, from: p.rate, to: rate)
         let need = Int64(frames) * Int64(s.kind == .m4a ? 1 : 2 * s.bits / 8)
+        guard s.kind != .aiff || need < 4_294_000_000 else { throw Trouble(.format, "An AIFF file can hold 4 GB at most, and this would be \(need / 1_000_000_000) GB. Choose WAV or FLAC.") }
         if let free = Store.freeSpace(url.deletingLastPathComponent()), free < need + 50_000_000 { throw Trouble(.disk, "There is not enough room on the disk. About \(need / 1_000_000) MB are needed.") }
         var sink: any SoundSink = switch s.kind {
         case .wav, .aiff: try PlainSink(hidden, isWAV: s.kind == .wav, bits: s.bits, rate: rate, info: info)

@@ -42,6 +42,7 @@ import Observation
         model.onChange = { [weak self] in self?.changed() }
         model.onRecorded = { [weak self] in self?.now() }
         model.folder = { [weak self] in self?.url ?? url }
+        model.recorder.rescue = { [weak den] rate in den.flatMap { d in let u = d.newPlace(); return (try? Store.create(u, Project(rate: rate))) == nil ? nil : u } }
         if unsaved { changed() }
     }
     var url: URL { file.folder.url }
@@ -146,8 +147,8 @@ import Observation
         timer?.cancel()
         first = nil
         keepCopy()
-        let p = model.project, n = revision, old = url, home = isHome, extra = model.found.map(\.file)
-        let r = await model.work("Saving “\(new.deletingPathExtension().lastPathComponent)”") { f in try Store.copy(p, from: old, to: new, replaces: true, extra: extra, progress: f.step) }
+        let p = model.project, n = revision, old = url, home = isHome, extra = model.found.map(\.file), missing = Set(model.missing.keys), open = model.box.sources
+        let r = await model.work("Saving “\(new.deletingPathExtension().lastPathComponent)”") { f in try Store.copy(p, from: old, to: new, replaces: true, extra: extra, missing: missing, open: open, progress: f.step) }
         switch r {
         case .failure(let e):
             if hasUnsaved { changed() }
@@ -171,6 +172,13 @@ import Observation
             if all.contains(where: { $0.hasPrefix("rec-") && $0.hasSuffix(".caf") && !known.contains($0) }) { Self.trash(old, named: "Novrin Audio, recordings left over") } else { den?.remove(old) }
         }
     }
+    /// Nothing was made in it. Should there be a recording all the same, it goes to the Trash.
+    func discard() async {
+        timer?.cancel()
+        guard isHome else { return }
+        copy.queue.sync { [copy] in copy.forget(upTo: .max) }
+        await leave(url)
+    }
     /// The user does not want this project: to the Trash, with a name that can be read.
     func throwAway() async {
         timer?.cancel()
@@ -179,7 +187,7 @@ import Observation
         copy.queue.sync { [copy] in copy.forget(upTo: .max) }
         await Recorder.apart { Self.trash(old, named: "Novrin Audio, not saved") }
     }
-    private nonisolated static func trash(_ u: URL, named name: String) {
+    nonisolated static func trash(_ u: URL, named name: String) {
         let to = u.deletingLastPathComponent().appendingPathComponent("\(name) \(UUID().uuidString.prefix(4)).\(FileFormat.ending)")
         guard rename(u.path, to.path) == 0 else { return }
         _ = Bin.put(to)

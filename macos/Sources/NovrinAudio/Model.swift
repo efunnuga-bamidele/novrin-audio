@@ -71,8 +71,11 @@ import Observation
     let recorder: Recorder
     /// Where the project lies now. Set by the keeper.
     @ObservationIgnored var folder: () -> URL = { FileManager.default.temporaryDirectory }
-    /// The files that were brought in since the project was opened. An export must not replace them.
-    @ObservationIgnored private(set) var origins: [URL] = []
+    /// The files that were brought in since the app was started, in any window. An export must not replace them.
+    private(set) static var origins: [URL] = [], originIDs = Set<FileID>()
+    private static func remember(_ u: URL) async { origins.append(u); if let id = await Recorder.apart({ FileID(u) }) { originIDs.insert(id) } }
+    /// Opens a project in a window of its own. Set by the app.
+    @ObservationIgnored var openAnother: (URL) -> Void = { _ in }
     @ObservationIgnored var onChange: () -> Void = {}
     @ObservationIgnored var onRecorded: () -> Void = {}
     @ObservationIgnored var onTick: () -> Void = {}
@@ -87,6 +90,11 @@ import Observation
         transport = Transport(output)
         recorder = Recorder(input, limits: recording, away: { Recorder.awayNow() })
         recorder.onEnd = { [weak self] take, _ in self?.recorded(take) }
+        recorder.onRescued = { [weak self] in self?.openAnother($0) }
+        recorder.onLate = { [weak self] u, f in
+            guard let self, u.deletingLastPathComponent().path == Store.sounds(folder()).path, !project.sounds.contains(where: { $0.file == f.file }), !found.contains(where: { $0.id == f.id }) else { return }
+            found.append(f)
+        }
     }
 
     // MARK: What is seen
@@ -143,8 +151,17 @@ import Observation
         var p = old
         let known = Set(p.sounds.map(\.id))
         p.sounds += project.sounds.filter { !known.contains($0.id) }
+        // And with them the rate in which they are
+        if !p.sounds.isEmpty, p.rate != project.rate {
+            func turn(_ x: Int) -> Int { Int((Double(x) / Double(p.rate) * Double(project.rate)).rounded(.down)) }
+            for i in p.markers.indices { p.markers[i].at = turn(p.markers[i].at) }
+            for t in p.tracks.indices { var last = -1; for i in p.tracks[t].line.indices { last = max(last + 1, turn(p.tracks[t].line[i].at)); p.tracks[t].line[i].at = last } }
+            p.rate = project.rate
+        }
         return p
     }
+    /// A number for a new sound that nothing has had in any earlier step, because sounds are carried back into those.
+    private var freshID: Int { undos.reduce(project.nextID) { max($0, $1.project.nextID) } }
     private func become(_ p: Project) {
         project = p
         draft = nil
@@ -481,10 +498,11 @@ import Observation
                 if case .success(let x) = r { second = x }
             }
             while busy != nil { try? await Task.sleep(for: .milliseconds(20)) }
-            sound.id = project.nextID
+            sound.id = freshID
             var used = sound
-            if var s = second?.sound { s.id = sound.id + 1; s.name = sound.name + " (in time)"; s.isRecording = true; peaks[sound.id] = pictures; box.open(sound, in: self.folder(), rate: rate); used = s; pictures = second!.peaks }
-            box.open(used, in: self.folder(), rate: rate)
+            if var s = second?.sound { s.id = sound.id + 1; s.name = sound.name + " (in time)"; s.isRecording = true; peaks[sound.id] = pictures; used = s; pictures = second!.peaks }
+            let both = Set([sound.id, used.id]), box = box, project = self.folder(), first = sound, last = used
+            await Recorder.apart { if both.count > 1 { box.open(first, in: project, rate: rate) }; _ = box.open(last, in: project, rate: rate) }
             peaks[used.id] = pictures
             self.pictures += 1
             let a = max(take.from, take.start), n = used.length - (a - take.start)
@@ -501,7 +519,7 @@ import Observation
                 id = c.id
             }
             onRecorded()
-            if let why { say("The recording could not be put on its track: \(why) It is kept in the project and is offered when you open it again.") } else if let id { pick([id]); cursor = a; live.time = a; onTick(); say(words ?? "Recorded \(TimeText.spoken(n, rate)).") } else { say(words ?? "Stopped before the count-in was over. What was heard until then is in the list of sounds.") }
+            if let why { say("The recording could not be put on its track: \(why) It is kept in the project’s folder."); found.append(.init(file: sound.file, length: sound.length, channels: sound.channels, place: Place(start: take.start, from: take.from, track: take.sound.name))) } else if let id { pick([id]); cursor = a; live.time = a; onTick(); say(words ?? "Recorded \(TimeText.spoken(n, rate)).") } else { say(words ?? "Stopped before the count-in was over. What was heard until then is in the list of sounds.") }
         }
     }
 
@@ -533,19 +551,23 @@ import Observation
                 bad.append(reason(e))
             case .success(let x):
                 var s = x.sound
-                s.id = project.nextID
-                box.open(s, in: folder(), rate: rate)
+                s.id = freshID
+                let box = box, project = folder(), sound = s
+                await Recorder.apart { _ = box.open(sound, in: project, rate: rate) }
+                await Self.remember(u)
                 peaks[s.id] = x.peaks
-                origins.append(u)
                 var id: Int?
-                attempt("Bring In “\(s.name)”") { p in
+                let why = attempt("Bring In “\(s.name)”") { p in
                     p.sounds.append(s)
                     let free = p.track(last).map { t in k == 0 && !t.clips.contains { !$0.isOff && $0.end > start && $0.start < start + s.length } } ?? false
                     let t = free ? last! : p.addTrack(s.name, at: p.trackIndex(last).map { $0 + 1 })
                     last = t
                     id = p.place(s, on: t, at: start)
                 }
-                if let id { new.insert(id) }
+                if let why {
+                    bad.append("“\(s.name)” was not brought in: \(why)")
+                    await Recorder.apart { Store.removeSound(into.appendingPathComponent(sound.file)) }
+                } else if let id { new.insert(id) }
             }
         }
         pictures += 1
@@ -585,9 +607,10 @@ import Observation
         case .success(let x):
             var s = x.sound
             s.id = id; s.name = old.name; s.isRecording = old.isRecording
-            origins.append(url)
+            await Self.remember(url)
             if let why = attempt("Replace Sound", { p in if let i = p.sounds.firstIndex(where: { $0.id == id }) { p.sounds[i] = s } }) { say("This file does not fit: \(why)"); return }
-            missing[id] = box.open(s, in: folder(), rate: rate)
+            let box = box, project = folder(), sound = s
+            missing[id] = await Recorder.apart { box.open(sound, in: project, rate: rate) }
             peaks[id] = x.peaks
             pictures += 1
             // An older step would look for the old file
@@ -597,18 +620,20 @@ import Observation
         }
     }
     /// Puts a recording that was left behind by a crash on a track of its own.
-    func take(_ f: Store.Found) {
-        let s = Sound(id: project.nextID, file: f.file, name: (f.place?.track ?? "Recording") + " (found)", channels: f.channels, length: f.length, isRecording: true)
+    func take(_ f: Store.Found) async {
+        let s = Sound(id: freshID, file: f.file, name: String((f.place?.track ?? "Recording").prefix(200)) + " (found)", channels: f.channels, length: f.length, isRecording: true)
         let start = f.place?.start ?? 0, from = max(0, max(f.place?.from ?? 0, start)), skip = min(max(0, from - start), f.length - 1)
-        guard box.open(s, in: folder(), rate: rate) == nil else { say("The recording cannot be read."); return }
+        let box = box, folder = folder(), rate = rate
+        guard await Recorder.apart({ box.open(s, in: folder, rate: rate) }) == nil else { say("The recording cannot be read."); return }
+        guard found.contains(where: { $0.id == f.id }), !project.sounds.contains(where: { $0.id == s.id }) else { say("Please try again."); return }
         var id: Int?
-        attempt("Bring Back Recording") { p in
+        let why = attempt("Bring Back Recording") { p in
             p.sounds.append(s)
             let t = p.addTrack(s.name)
             id = p.place(s, on: t, at: from)
             if let id, skip > 0 { p.change(clip: id) { $0.offset = skip; $0.length -= skip } }
         }
-        guard let id else { return }
+        guard why == nil, let id else { say("The recording could not be put on a track: \(why ?? "") It is still offered here."); return }
         found.removeAll { $0.id == f.id }
         pick([id])
         openSounds()
@@ -619,8 +644,8 @@ import Observation
     func use(_ s: Sound) {
         let t = stretch?.from ?? cursor
         var id: Int?
-        attempt("Use Sound") { p in id = p.place(s, on: self.trackID ?? p.addTrack(), at: t) }
-        if let id { pick([id]) }
+        let why = attempt("Use Sound") { p in id = p.place(s, on: self.trackID ?? p.addTrack(), at: t) }
+        if why == nil, let id { pick([id]) }
     }
     func setFound(_ f: [Store.Found]) { found = f }
     func forget(_ f: Store.Found) { found.removeAll { $0.id == f.id } }

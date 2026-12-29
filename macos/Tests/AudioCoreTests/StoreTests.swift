@@ -79,7 +79,7 @@ import Testing
         #expect(names(t.url) == before)
         // A missing sound is missing in the copy too, and nothing else happens
         unlink(Store.sounds(u).appendingPathComponent(f).path)
-        _ = try Store.copy(p, from: u, to: t.url.appendingPathComponent("D.naudio"), replaces: false)
+        _ = try Store.copy(p, from: u, to: t.url.appendingPathComponent("D.naudio"), replaces: false, missing: [1])
         #expect(try Store.load(t.url.appendingPathComponent("D.naudio")).project == p)
         #expect(SoundBox().open(p.sounds[0], in: t.url.appendingPathComponent("D.naudio"), rate: 48_000) != nil)
     }
@@ -113,6 +113,39 @@ import Testing
         try JSONEncoder().encode(Place(start: 777, from: 800, track: "Voice")).write(to: w.url.deletingPathExtension().appendingPathExtension("place"))
         let l = try Store.load(u)
         #expect(l.found == [.init(file: name, length: 5000, channels: 1, place: Place(start: 777, from: 800, track: "Voice"))])
+    }
+    /// Its disk is gone, or somebody deleted it: never a copy without its sounds that calls itself complete.
+    @Test func aCopyIsWholeOrFails() throws {
+        let (u, p, _) = try make(), box = SoundBox(), to = t.url.appendingPathComponent("B.naudio"), left = Project.newSoundName(isRecording: true)
+        #expect(box.open(p.sounds[0], in: u, rate: 48_000) == nil)
+        let bytes = try Data(contentsOf: Store.sounds(u).appendingPathComponent(p.sounds[0].file))
+        #expect { try Store.copy(p, from: u, to: to, replaces: false, extra: [left]) } throws: { ($0 as? Trouble)?.kind == .gone }
+        try FileManager.default.removeItem(at: u)
+        #expect { try Store.copy(p, from: u, to: to, replaces: false) } throws: { ($0 as? Trouble)?.kind == .gone }
+        #expect(names(t.url).allSatisfy { !$0.hasSuffix("naudio") && !$0.hasSuffix("saving") })
+        // The app still holds the sound open
+        _ = try Store.copy(p, from: u, to: to, replaces: false, open: box.sources)
+        #expect(try Data(contentsOf: Store.sounds(to).appendingPathComponent(p.sounds[0].file)) == bytes)
+        // What the user knows to be missing holds up nothing
+        #expect(try Store.load({ let x = t.url.appendingPathComponent("C.naudio"); _ = try Store.copy(p, from: u, to: x, replaces: false, missing: [1]); return x }()).project == p)
+    }
+    @Test func impossiblePlacesAreIgnored() throws {
+        let (u, _, _) = try make(), name = Project.newSoundName(isRecording: true), w = try SoundWriter(Store.sounds(u).appendingPathComponent(name), rate: 48_000, channels: 1)
+        try w.append(Made.noise(-20, 5000), frames: 5000); w.finish()
+        for x in [Place(start: .min, from: 1, track: "V"), Place(start: 0, from: .max, track: "V"), Place(start: 0, from: 0, track: String(repeating: "x", count: 5000))] {
+            try JSONEncoder().encode(x).write(to: w.url.deletingPathExtension().appendingPathExtension("place"))
+            let f = try Store.load(u).found
+            #expect(f.count == 1 && f[0].place == nil)
+        }
+    }
+    @Test func linksIntoAProject() throws {
+        let (u, _, _) = try make(), link = t.url.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: Store.sounds(u))
+        #expect(Exporter.refusal(link.appendingPathComponent("x.wav"), sources: []) != nil)
+        let own = try t.file("own.wav", [Made.noise(-20, 100)], rate: 48_000), id = try #require(FileID(own))
+        let moved = t.url.appendingPathComponent("moved.wav")
+        try FileManager.default.moveItem(at: own, to: moved)
+        #expect(Exporter.refusal(moved, sources: [own], known: [id]) != nil)
     }
     @Test func theAppsOwnFolder() throws {
         let f = t.url.appendingPathComponent("Den"), d = try #require(Den(f)), p = try make().p

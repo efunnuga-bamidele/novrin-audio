@@ -59,9 +59,16 @@ import UniformTypeIdentifiers
 
     /// Text that is still being composed goes into the project first.
     private func endTyping() { if window.firstResponder is NSText { window.makeFirstResponder(nil); holder.focus() } }
-    private func endRecording() async {
+    /// False when it is still not done after a while: a disk may not answer.
+    private func endRecording() async -> Bool {
         if model.isRecording { model.stopRecording() }
-        while model.isRecording || model.isTaking { try? await Task.sleep(for: .milliseconds(10)) }
+        return await wait { self.model.isRecording || self.model.isTaking }
+    }
+    var patience = 40.0
+    private func wait(_ goesOn: () -> Bool) async -> Bool {
+        let end = Date() + patience
+        while goesOn(), Date() < end { try? await Task.sleep(for: .milliseconds(10)) }
+        return !goesOn()
     }
     @discardableResult func save() async -> Bool {
         endTyping()
@@ -70,7 +77,7 @@ import UniformTypeIdentifiers
     }
     @discardableResult func saveAs() async -> Bool {
         endTyping()
-        await endRecording()
+        guard await endRecording() else { model.say("Please wait a moment: the disk does not answer yet."); return false }
         model.leaveStart()
         guard model.busy == nil else { model.say("Please wait a moment."); return false }
         let p = NSSavePanel()
@@ -87,19 +94,31 @@ import UniformTypeIdentifiers
         named()
         return true
     }
-    /// True when the window may go: everything is in the project, or the user does not want it.
+    /// The user does not want this project. It goes to the Trash when all windows may close, not before.
+    private(set) var isUnwanted = false
+    func stay() { isUnwanted = false }
+    /// The last step before the window goes.
+    func leave() async { if isUnwanted { if isEmpty { await keeper.discard() } else { await keeper.throwAway() } } }
+    private var isEmpty: Bool { model.project.sounds.isEmpty && model.project.tracks.allSatisfy { $0.clips.isEmpty } && model.found.isEmpty }
+    /// True when the window may go: everything is in the project, or the user does not want it. Nothing is thrown away yet.
     func mayClose() async -> Bool {
+        isUnwanted = false
         endTyping()
         model.drop()
         model.stop()
-        await endRecording()
-        if let b = model.busy {
-            b.flag.stop()
-            while model.busy != nil { try? await Task.sleep(for: .milliseconds(10)) }
+        var isDone = await endRecording()
+        if let b = model.busy { b.flag.stop(); isDone = await wait { self.model.busy != nil } && isDone }
+        if !isDone {
+            let a = NSAlert()
+            a.messageText = "“\(keeper.name)” is not finished yet."
+            a.informativeText = "The disk does not answer, or the work takes long. What was recorded is offered when the project is opened again."
+            a.addButton(withTitle: "Cancel")
+            a.addButton(withTitle: "Close Anyway").hasDestructiveAction = true
+            return ask(a) == .alertSecondButtonReturn
         }
         if keeper.isHome {
             // Nothing was made: nothing is asked
-            if model.project.sounds.isEmpty, model.project.tracks.allSatisfy({ $0.clips.isEmpty }), model.found.isEmpty { await keeper.throwAway(); return true }
+            if isEmpty { isUnwanted = true; return true }
             let a = NSAlert()
             a.messageText = "Save “\(keeper.name)”?"
             a.informativeText = "The project has no place of its own yet. If you do not save it, it goes to the Trash with its recordings."
@@ -109,7 +128,7 @@ import UniformTypeIdentifiers
             window.deminiaturize(nil)
             switch ask(a) {
             case .alertFirstButtonReturn: return await saveAs()
-            case .alertThirdButtonReturn: await keeper.throwAway(); return true
+            case .alertThirdButtonReturn: isUnwanted = true; return true
             default: return false
             }
         }
@@ -127,7 +146,7 @@ import UniformTypeIdentifiers
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard !isClosing else { return false }
         isClosing = true
-        Task { let ok = await mayClose(); isClosing = false; if ok { window.close() } }
+        Task { let ok = await mayClose(); isClosing = false; if ok { await leave(); window.close() } }
         return false
     }
     func windowWillClose(_ notification: Notification) { model.stop(); keeper.finish(); onClose(self) }
@@ -176,7 +195,7 @@ import UniformTypeIdentifiers
     func run(_ w: Wish) async {
         model.stop()
         guard model.busy == nil, !model.isRecording else { model.say("Please wait a moment."); return }
-        let p = model.project, s = w.settings, src = model.box.sources, origins = model.origins
+        let p = model.project, s = w.settings, src = model.box.sources, origins = AudioModel.origins, ids = AudioModel.originIDs
         let range = w.what == .selected ? model.stretch.map { $0.from..<$0.to } : p.heardLength > 0 ? 0..<p.heardLength : nil
         guard let range else { alert("There is nothing to export.", "No clip can be heard."); return }
         let silent = Set(p.tracks.filter { p.isHeard($0) }.flatMap(\.clips).filter { !$0.isOff }.map(\.sound)).filter { !model.box.has($0) }
@@ -188,15 +207,17 @@ import UniformTypeIdentifiers
             a.addButton(withTitle: "Export Anyway")
             guard ask(a) == .alertSecondButtonReturn else { return }
         }
-        var jobs: [(url: URL, track: Int?)] = []
+        var jobs: [(url: URL, track: Int?, replaces: Bool)] = []
         if w.what == .tracks {
             let o = NSOpenPanel()
             o.canChooseDirectories = true; o.canChooseFiles = false; o.canCreateDirectories = true
             o.prompt = "Export Here"
             o.message = "Each track becomes a file in this folder."
             guard let folder = askFiles(o).first else { return }
-            jobs = Exporter.names(p, base: keeper.name, s.kind).map { (folder.appendingPathComponent($0.name), $0.track) }
-            let there = jobs.filter { FileManager.default.fileExists(atPath: $0.url.path) }
+            jobs = Exporter.names(p, base: keeper.name, s.kind).map { (folder.appendingPathComponent($0.name), $0.track, false) }
+            // Only what the user has seen in the question is replaced
+            jobs = await Recorder.apart { [jobs] in jobs.map { ($0.url, $0.track, FileManager.default.fileExists(atPath: $0.url.path)) } }
+            let there = jobs.filter(\.replaces)
             if !there.isEmpty {
                 let a = NSAlert()
                 a.messageText = there.count == 1 ? "“\(there[0].url.lastPathComponent)” is already there." : "\(there.count) of these files are already there."
@@ -210,13 +231,13 @@ import UniformTypeIdentifiers
             o.allowedContentTypes = [UTType(filenameExtension: s.kind.rawValue) ?? .audio]
             o.nameFieldStringValue = keeper.name + (w.what == .selected ? " part" : "")
             guard let u = askPlace(o) else { return }
-            jobs = [(u, nil)]
+            jobs = [(u, nil, await Recorder.apart { FileManager.default.fileExists(atPath: u.path) })]
         }
         guard !jobs.isEmpty else { return }
-        for j in jobs { if let why = Exporter.refusal(j.url, sources: origins) { alert("The export did not start.", why); return } }
+        for j in jobs { if let why = await Recorder.apart({ Exporter.refusal(j.url, sources: origins, known: ids) }) { alert("The export did not start.", why); return } }
         let r = await model.work("Exporting") { [jobs] f in
             var all: [Exporter.Outcome] = []
-            for (k, j) in jobs.enumerated() { all.append(try Exporter.run(p, src, range, track: j.track, to: j.url, replaces: true, s) { f.step((Double(k) + $0) / Double(jobs.count)) }) }
+            for (k, j) in jobs.enumerated() { all.append(try Exporter.run(p, src, range, track: j.track, to: j.url, replaces: j.replaces, s) { f.step((Double(k) + $0) / Double(jobs.count)) }) }
             return all
         }
         switch r {

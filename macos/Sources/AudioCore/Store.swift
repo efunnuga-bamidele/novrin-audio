@@ -26,7 +26,7 @@ public enum Store {
         return statfs(folder.path, &s) == 0 ? Int64(s.f_bavail) * Int64(s.f_bsize) : nil
     }
     /// Only for sounds of our own that never became part of a project.
-    static func removeSound(_ url: URL) { for e in ["caf", "peaks", "place"] { unlink(url.deletingPathExtension().appendingPathExtension(e).path) } }
+    public static func removeSound(_ url: URL) { for e in ["caf", "peaks", "place"] { unlink(url.deletingPathExtension().appendingPathExtension(e).path) } }
 
     // MARK: Reading
 
@@ -60,7 +60,7 @@ public enum Store {
         for name in ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).sorted().prefix(20_000) where name.hasPrefix("rec-") && Project.isSoundName(name) && !known.contains(name) && found.count < 50 {
             let url = dir.appendingPathComponent(name)
             guard let s = try? SoundReader(url), s.rate == p.rate, s.length > 0 else { continue }
-            let place = (try? bytes(url.deletingPathExtension().appendingPathExtension("place"), most: 10_000)).flatMap { try? JSONDecoder().decode(Place.self, from: $0) }
+            let place = (try? bytes(url.deletingPathExtension().appendingPathExtension("place"), most: 10_000)).flatMap { try? JSONDecoder().decode(Place.self, from: $0) }.flatMap { $0.isPossible(p.rate) ? $0 : nil }
             found.append(Found(file: name, length: s.length, channels: s.channels, place: place))
         }
         return Loaded(project: p, stamp: Stamp(d), found: found)
@@ -112,12 +112,33 @@ public enum Store {
     }
     private static func sync(_ folder: URL) { let fd = Darwin.open(folder.path, O_RDONLY | O_CLOEXEC); if fd >= 0 { fsync(fd); close(fd) } }
 
+    /// Whether something at this place would be inside a project, also through links.
+    static func isInProject(_ place: URL) -> Bool {
+        let parent = place.deletingLastPathComponent()
+        return (parent.pathComponents + parent.resolvingSymlinksInPath().pathComponents).contains { $0.lowercased().hasSuffix("." + FileFormat.ending) }
+    }
+    /// Whether there are recordings in the project's folder, known or not, readable or not.
+    public static func hasRecordings(_ folder: URL) -> Bool { ((try? FileManager.default.contentsOfDirectory(atPath: sounds(folder).path)) ?? []).contains { $0.hasPrefix("rec-") && $0.hasSuffix(".caf") } }
+    /// From the open file, whose name is gone.
+    private static func copy(_ r: SoundReader, _ s: Sound, _ to: URL, _ progress: (Double) -> Bool) throws(Trouble) {
+        let w = try SoundWriter(to, rate: r.rate, channels: r.channels)
+        var b = [Float](repeating: 0, count: 65_536 * r.channels), at = 0
+        while at < s.length {
+            guard progress(Double(at) / Double(s.length)) else { throw Trouble(.stopped, "Stopped.") }
+            guard let n = b.withUnsafeMutableBufferPointer({ r.raw(at, min(65_536, s.length - at), $0.baseAddress!) }), n > 0 else { throw Trouble(.disk, "The sound “\(s.name)” cannot be read any more. Its disk may be gone.") }
+            try w.append(b, frames: n)
+            at += n
+        }
+        guard w.finish() else { throw Trouble(.disk, "The sound “\(s.name)” could not be copied completely.") }
+    }
+
     /// A copy of a project with all its sounds at a new place. Under a hidden name until everything is there.
     /// `replaces`: the user has agreed; what is there goes to the Trash. `extra`: recordings that a crash left behind and that the project does not know yet.
-    public static func copy(_ p: Project, from old: URL, to place: URL, replaces: Bool, extra: [String] = [], progress: (Double) -> Bool = { _ in true }) throws(Trouble) -> Stamp {
+    /// `missing`: sounds that the user knows to be missing. Any other one that cannot be copied ends it. `open`: the sounds as the app holds them; they can be read although their folder was deleted.
+    public static func copy(_ p: Project, from old: URL, to place: URL, replaces: Bool, extra: [String] = [], missing: Set<Int> = [], open: Sources = { _ in nil }, progress: (Double) -> Bool = { _ in true }) throws(Trouble) -> Stamp {
         let parent = place.deletingLastPathComponent(), hidden = parent.appendingPathComponent(".\(UUID().uuidString).saving"), name = place.deletingPathExtension().lastPathComponent
         // Inside itself it would never end, and a project in a project is lost to the eye
-        guard !place.deletingLastPathComponent().pathComponents.contains(where: { $0.lowercased().hasSuffix("." + FileFormat.ending) }) else { throw Trouble(.disk, "A project cannot be saved inside another project.") }
+        guard !isInProject(place) else { throw Trouble(.disk, "A project cannot be saved inside another project.") }
         func real(_ u: URL) -> String { u.resolvingSymlinksInPath().path }
         guard real(place) != real(old) else { throw Trouble(.disk, "This is the project itself.") }
         var done = false
@@ -131,9 +152,12 @@ public enum Store {
             guard progress(need > 0 ? Double(sofar) / Double(need) : 0) else { throw Trouble(.stopped, "Stopped.") }
             let from = sounds(old).appendingPathComponent(s.file), to = sounds(hidden).appendingPathComponent(s.file)
             sofar += Int64(s.length) * 4 * Int64(s.channels)
-            // What is missing here is missing there
-            guard lstat(from.path, &a) == 0 else { continue }
-            guard a.st_mode & S_IFMT == S_IFREG else { continue }
+            guard lstat(from.path, &a) == 0, a.st_mode & S_IFMT == S_IFREG else {
+                if let r = open(s.id) as? SoundReader { try copy(r, s, to, progress); continue }
+                // What is known to be missing here is missing there
+                if missing.contains(s.id) { continue }
+                throw Trouble(.gone, "The sound “\(s.name)” cannot be read any more. Its disk may be gone.")
+            }
             guard copyfile(from.path, to.path, nil, copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA | COPYFILE_EXCL)) == 0 else { throw Trouble(.disk, "The sound “\(s.name)” could not be copied: \(reason()).") }
             let fd = Darwin.open(to.path, O_RDONLY | O_CLOEXEC)
             guard fd >= 0, fstat(fd, &b) == 0, a.st_size == b.st_size, fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { let e = errno; if fd >= 0 { close(fd) }; throw Trouble(.disk, "The sound “\(s.name)” could not be copied completely: \(reason(e)).") }
@@ -144,7 +168,10 @@ public enum Store {
         for f in extra where !p.sounds.contains(where: { $0.file == f }) {
             for e in ["caf", "place"] {
                 let from = sounds(old).appendingPathComponent(f).deletingPathExtension().appendingPathExtension(e), to = sounds(hidden).appendingPathComponent(from.lastPathComponent)
-                guard lstat(from.path, &a) == 0, a.st_mode & S_IFMT == S_IFREG else { continue }
+                guard lstat(from.path, &a) == 0, a.st_mode & S_IFMT == S_IFREG else {
+                    if e == "place" { continue }
+                    throw Trouble(.gone, "A recording that was left over cannot be read any more. Its disk may be gone.")
+                }
                 guard copyfile(from.path, to.path, nil, copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA | COPYFILE_EXCL)) == 0 else { throw Trouble(.disk, "A recording that was left over could not be copied: \(reason()).") }
             }
         }

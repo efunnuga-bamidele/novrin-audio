@@ -88,7 +88,7 @@ private struct FoundView: View {
     var body: some View {
         if let f = model.found.first {
             Notice(text: "A recording of \(TimeText.spoken(f.length, model.rate))\(f.place.map { " for the track “\($0.track)”" } ?? "") was not finished when the app stopped. It is still there." + (model.found.count > 1 ? " \(model.found.count - 1) more." : ""), symbol: "waveform.badge.exclamationmark") {
-                Button("Bring It Back") { model.take(f) }.buttonStyle(.chip)
+                Button("Bring It Back") { Task { await model.take(f) } }.buttonStyle(.chip)
                 Button("Later") { model.forget(f) }.buttonStyle(.chip).help("It stays in the project’s folder and is offered again the next time")
             }
         }

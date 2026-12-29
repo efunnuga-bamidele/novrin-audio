@@ -128,6 +128,33 @@ import Testing
         await until("low") { f.state.isLow }
         #expect(await f.finish().frames == 480)
     }
+    /// A server that hangs: noticed, the microphone goes off, and what is not on the disk goes elsewhere.
+    @Test func aDiskThatHangs() async throws {
+        let gate = DispatchSemaphore(value: 0), hangs = Lock(false), other = Temp(), away = other.url, x = Made.noise(-20, 96_000), t0 = Transport.clock
+        let r = recorder { $0.stall = 0.4; $0.silence = 60 }
+        r.beforeWrite = { if hangs.get() { gate.wait(); gate.signal() } }
+        r.rescue = { rate in let u = away.appendingPathComponent("R.naudio"); return (try? Store.create(u, Project(rate: rate))) == nil ? nil : u }
+        var saved: URL?, late: Store.Found?, end: Recorder.End?
+        r.onRescued = { saved = $0 }; r.onLate = { late = $1 }; r.onEnd = { end = $1 }
+        begin(r, Transport(Ear(live: false)))
+        await until("open") { mouth.isOpen }
+        func piece(_ k: Int) { mouth.piece?(Piece(samples: Array(x[(k * 4800)..<(k * 4800 + 4800)]), channels: 1, rate: 48_000, clock: t0 + Double(k) / 10)) }
+        for k in 0..<5 { piece(k) }
+        await until("written") { r.frames == 24_000 && r.start != nil }
+        hangs.set(true)
+        for k in 5..<15 { piece(k) }
+        await until("noticed") { r.phase == .off }
+        #expect(!mouth.isOpen && end == .stalled && r.message?.contains("does not answer") == true)
+        let l = try Store.load(try #require(saved)), f = try #require(l.found.first), s = try SoundReader(Store.sounds(saved!).appendingPathComponent(f.file))
+        // Everything since the last time the disk had surely got it
+        #expect(f.length == 72_000 && f.place?.track == "Voice")
+        var a = [Float](repeating: 0, count: f.length), b = a
+        #expect(s.read(0, f.length, &a, &b) && a == Array(x[0..<72_000]))
+        // The disk answers after all: the recording there is told about, whole
+        hangs.set(false); gate.signal()
+        await until("late") { late != nil }
+        #expect(late?.length == 72_000)
+    }
     @Test func permission() async throws {
         mouth.permission = .notAsked; mouth.answer = false
         let r = recorder()
@@ -157,3 +184,5 @@ import Testing
         #expect(!mouth.isOpen && isEmpty)
     }
 }
+
+final class Lock<T: Sendable>: @unchecked Sendable { private let l = NSLock(); private var x: T; init(_ x: T) { self.x = x }; func get() -> T { l.withLock { x } }; func set(_ y: T) { l.withLock { x = y } } }
